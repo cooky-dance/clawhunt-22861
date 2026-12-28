@@ -1,0 +1,3377 @@
+diff --git a/tensorforge/archive.py b/tensorforge/archive.py
+index 93cd168..fc98e64 100644
+--- a/tensorforge/archive.py
++++ b/tensorforge/archive.py
+@@ -1,66 +1,219 @@
+-"""Access to the members of a format 2 package."""
++"""Access to the members of a format 2 package.
++
++This does not use zipfile, which loads the whole directory of an archive at
++once: names, extra fields and comments can add up to hundreds of megabytes.
++"""
+ 
+ from __future__ import annotations
+ 
+-import os
+-import zipfile
+-from typing import Iterator, Optional, Union
++import hashlib
++import struct
++import zlib
++from typing import BinaryIO, NamedTuple
+ 
+ from .errors import CheckpointError
+ from .limits import MAX_MEMBERS
+ 
+-_COMPRESSION = (zipfile.ZIP_STORED, zipfile.ZIP_DEFLATED)
+-_FLAG_ENCRYPTED = 0x1
++PACKAGE_MAGIC = b"PK\x03\x04"
++ASSET_PREFIX = "assets/"
++
++# Signature, flags, method, CRC, compressed size, size, the lengths of name,
++# extra field and comment, and the position of the local header.
++_ENTRY = struct.Struct("<4s4xHH4xIIIHHH8xI")
++_ENTRY_SIGNATURE = b"PK\x01\x02"
++# Signature and the lengths of name and extra field.
++_LOCAL_HEADER = struct.Struct("<4s22xHH")
++# Signature, size and position of the directory.
++_END = struct.Struct("<4s8xII2x")
++_END_SIGNATURE = b"PK\x05\x06"
++_MAX_COMMENT_BYTES = 0xFFFF
++_END64 = struct.Struct("<4s36xQQ")
++_END64_SIGNATURE = b"PK\x06\x06"
++_LOCATOR64_BYTES = 20
++_LOCATOR64_SIGNATURE = b"PK\x06\x07"
++
++_EXTRA_HEADER = struct.Struct("<HH")
++_EXTRA_ZIP64 = 1
++_MAX_EXTRA_FIELDS = 100
++# A size or position with this value is in the zip64 extra field instead.
++_IN_EXTRA = 0xFFFFFFFF
++
++_STORED = 0
++_DEFLATED = 8
++# Traditional encryption, compressed patch data and strong encryption.
++_UNSUPPORTED_FLAGS = 0x1 | 0x20 | 0x40
++_UTF8_FLAG = 0x800
++
++
++class Member(NamedTuple):
++    """Where a member is and what its data must look like."""
++
++    raw_name_digest: bytes
++    method: int
++    crc: int
++    compressed_size: int
++    size: int
++    position: int
++
++
++def is_package(stream: BinaryIO) -> bool:
++    """Tell whether ``stream`` holds a format 2 file, as opposed to format 1."""
++    stream.seek(0)
++    return stream.read(len(PACKAGE_MAGIC)) == PACKAGE_MAGIC
++
++
++def _digest(name: bytes) -> bytes:
++    return hashlib.sha256(name).digest()
++
++
++def _name_key(name: str) -> bytes:
++    return _digest(name.encode("utf-8", "surrogatepass"))
++
++
++def _resolve_zip64(extra: bytes, values: list[int]) -> list[int]:
++    """Replace the numbers in ``values`` that are stored in the zip64 extra field."""
++    position = 0
++    for _ in range(_MAX_EXTRA_FIELDS):
++        if position + _EXTRA_HEADER.size > len(extra):
++            break
++        field, size = _EXTRA_HEADER.unpack_from(extra, position)
++        position += _EXTRA_HEADER.size
++        if field == _EXTRA_ZIP64:
++            count = values.count(_IN_EXTRA)
++            if size < 8 * count or position + size > len(extra):
++                break
++            numbers = iter(struct.unpack_from(f"<{count}Q", extra, position))
++            return [next(numbers) if value == _IN_EXTRA else value for value in values]
++        position += size
++    raise CheckpointError("damaged package: invalid zip64 field")
+ 
+ 
+ class PackageReader:
+-    """Read members of the package at ``path``.
++    """Read members of the package in ``stream``, which the caller closes.
+ 
+-    ``key`` is the signing key supplied by the caller, if any.
++    Raises CheckpointError if it is not an acceptable archive.
+     """
+ 
+-    def __init__(self, path: Union[str, os.PathLike], key: Optional[bytes] = None) -> None:
+-        self.path = os.fspath(path)
+-        self.key = key
+-        self._zip = zipfile.ZipFile(self.path)
+-        try:
+-            self._check_members()
+-        except CheckpointError:
+-            self._zip.close()
+-            raise
++    def __init__(self, stream: BinaryIO) -> None:
++        self._stream = stream
++        self._file_size = stream.seek(0, 2)
++        # Names can be long, so the members are kept under digests of them.
++        self._members: dict[bytes, Member] = {}
++        self.asset_count = 0
++        self._read_directory()
+ 
+-    def _check_members(self) -> None:
+-        infos = self._zip.infolist()
+-        if len(infos) > MAX_MEMBERS:
+-            raise CheckpointError(f"package has more than {MAX_MEMBERS} members")
+-        for info in infos:
+-            if info.compress_type not in _COMPRESSION or info.flag_bits & _FLAG_ENCRYPTED:
+-                raise CheckpointError(f"unsupported member encoding: {info.filename!r}")
++    def _read_at(self, position: int, size: int) -> bytes:
++        if not 0 <= position <= self._file_size - size:
++            raise CheckpointError("damaged package: data outside the file")
++        self._stream.seek(position)
++        data = self._stream.read(size)
++        if len(data) != size:
++            raise CheckpointError("damaged package: unexpected end of file")
++        return data
+ 
+-    def __enter__(self) -> "PackageReader":
+-        return self
++    def _find_directory(self) -> tuple[int, int, int]:
++        """Return start and end of the directory and what to add to its positions."""
++        tail_start = max(0, self._file_size - _END.size - _MAX_COMMENT_BYTES)
++        tail = self._read_at(tail_start, self._file_size - tail_start)
++        index = tail.rfind(_END_SIGNATURE)
++        if index < 0 or index + _END.size > len(tail):
++            raise CheckpointError("damaged package: no directory")
++        end = tail_start + index
++        _, size, position = _END.unpack_from(tail, index)
+ 
+-    def __exit__(self, *exc_info: object) -> None:
+-        self.close()
++        record = end - _LOCATOR64_BYTES - _END64.size
++        if record >= 0 and self._read_at(end - _LOCATOR64_BYTES, 4) == _LOCATOR64_SIGNATURE:
++            signature, size64, position64 = _END64.unpack(self._read_at(record, _END64.size))
++            if signature == _END64_SIGNATURE:
++                end, size, position = record, size64, position64
++        # Positions are off by the same amount if something precedes the archive.
++        shift = end - size - position
++        if shift < 0:
++            raise CheckpointError("damaged package: invalid directory position")
++        return end - size, end, shift
+ 
+-    def close(self) -> None:
+-        self._zip.close()
++    def _read_directory(self) -> None:
++        position, end, shift = self._find_directory()
++        while position < end:
++            if len(self._members) == MAX_MEMBERS:
++                raise CheckpointError(f"package has more than {MAX_MEMBERS} members")
++            entry = _ENTRY.unpack(self._read_at(position, _ENTRY.size))
++            signature, flags, method, crc, compressed_size, size = entry[:6]
++            name_size, extra_size, comment_size, header = entry[6:]
++            if signature != _ENTRY_SIGNATURE:
++                raise CheckpointError("damaged package: invalid directory entry")
++            if method not in (_STORED, _DEFLATED) or flags & _UNSUPPORTED_FLAGS:
++                raise CheckpointError("package has a member with an unsupported encoding")
++            position += _ENTRY.size
++            raw_name = self._read_at(position, name_size)
++            position += name_size
++            if _IN_EXTRA in (size, compressed_size, header):
++                size, compressed_size, header = _resolve_zip64(
++                    self._read_at(position, extra_size), [size, compressed_size, header]
++                )
++            position += extra_size + comment_size
++            self._add_member(
++                raw_name,
++                "utf-8" if flags & _UTF8_FLAG else "cp437",
++                Member(_digest(raw_name), method, crc, compressed_size, size, header + shift),
++            )
++        if position != end:
++            raise CheckpointError("damaged package: invalid directory size")
+ 
+-    def members(self) -> Iterator[zipfile.ZipInfo]:
+-        """Iterate over the members in directory order."""
+-        return iter(self._zip.infolist())
++    def _add_member(self, raw_name: bytes, encoding: str, member: Member) -> None:
++        try:
++            name = raw_name.decode(encoding)
++        except UnicodeDecodeError as exc:
++            raise CheckpointError("package has a member name that is not UTF-8") from exc
++        if "\0" in name:
++            raise CheckpointError("package has a member name with a NUL character")
++        key = _name_key(name)
++        if key in self._members:
++            raise CheckpointError(f"duplicate member {name[:100]!r}")
++        self._members[key] = member
++        self.asset_count += name.startswith(ASSET_PREFIX)
+ 
+     def has(self, name: str) -> bool:
+         """Tell whether the package has a member called ``name``."""
+-        return name in self._zip.NameToInfo
+-
+-    def read(self, member: Union[str, zipfile.ZipInfo], limit: int) -> bytes:
+-        """Return the content of ``member``, which may hold at most ``limit`` bytes."""
+-        if isinstance(member, str):
+-            if not self.has(member):
+-                raise CheckpointError(f"package has no member {member!r}")
+-            member = self._zip.getinfo(member)
+-        if member.file_size > limit:
+-            raise CheckpointError(f"member {member.filename!r} is larger than {limit} bytes")
+-        with self._zip.open(member) as stream:
+-            return stream.read(limit + 1)
++        return _name_key(name) in self._members
++
++    def check(self, name: str, limit: int) -> Member:
++        """Return the entry of member ``name`` if its declared size is within ``limit``."""
++        member = self._members.get(_name_key(name))
++        if member is None:
++            raise CheckpointError(f"package has no member {name!r}")
++        if member.size > limit:
++            raise CheckpointError(f"member {name!r} is larger than {limit} bytes")
++        if member.method == _STORED:
++            plausible = member.compressed_size == member.size
++        else:
++            # Deflate can encode nothing at all in any number of bytes.
++            plausible = member.compressed_size <= 2 * member.size + 1024
++        if not plausible:
++            raise CheckpointError(f"member {name!r} has implausible sizes")
++        return member
++
++    def read(self, name: str, limit: int) -> bytes:
++        """Return the content of member ``name``, which may hold at most ``limit`` bytes."""
++        member = self.check(name, limit)
++        start = member.position + _LOCAL_HEADER.size
++        signature, name_size, extra_size = _LOCAL_HEADER.unpack(
++            self._read_at(member.position, _LOCAL_HEADER.size)
++        )
++        if (
++            signature != PACKAGE_MAGIC
++            or _digest(self._read_at(start, name_size)) != member.raw_name_digest
++        ):
++            raise CheckpointError(f"member {name!r} has a damaged header")
++        data = self._read_at(start + name_size + extra_size, member.compressed_size)
++        if member.method == _DEFLATED:
++            stream = zlib.decompressobj(-zlib.MAX_WBITS)
++            try:
++                data = stream.decompress(data, member.size + 1)
++            except zlib.error as exc:
++                raise CheckpointError(f"member {name!r} is damaged: {exc}") from exc
++            if not stream.eof or stream.unused_data:
++                raise CheckpointError(f"member {name!r} does not have its declared size")
++        if len(data) != member.size or zlib.crc32(data) != member.crc:
++            raise CheckpointError(f"member {name!r} is damaged")
++        return data
+diff --git a/tensorforge/assets.py b/tensorforge/assets.py
+index 26032b3..f1b6f44 100644
+--- a/tensorforge/assets.py
++++ b/tensorforge/assets.py
+@@ -3,14 +3,58 @@
+ from __future__ import annotations
+ 
+ import os
+-import zipfile
++import stat
+ from typing import Optional, Union
+ 
+-from .archive import PackageReader
++from .archive import PackageReader, is_package
+ from .errors import CheckpointError
+-from .limits import MAX_ASSET_BYTES
+-from .manifest import ASSET_PREFIX, read_manifest
+-from .signing import verify_package
++from .fileio import DirectoryUpdate
++from .loader import LoadState, load_tensors
++from .manifest import read_assets, read_manifest
++
++# Common file system limits, in bytes.
++_MAX_COMPONENT_BYTES = 255
++_MAX_PATH_BYTES = 4095
++
++
++def _check_target(root: str, name: str) -> str:
++    """Return the target file of asset ``name`` below ``root``.
++
++    Raises CheckpointError if it cannot be written, or not without following
++    a symbolic link below ``root``.
++    """
++    parts = name.split("/")
++    target = os.path.join(root, *parts)
++    try:
++        if (
++            any(len(os.fsencode(part)) > _MAX_COMPONENT_BYTES for part in parts)
++            or len(os.fsencode(target)) > _MAX_PATH_BYTES
++        ):
++            raise CheckpointError(f"asset path {name!r} is too long")
++        for count in range(1, len(parts) + 1):
++            mode = os.lstat(os.path.join(root, *parts[:count])).st_mode
++            expected = stat.S_ISREG(mode) if count == len(parts) else stat.S_ISDIR(mode)
++            if not expected:
++                raise CheckpointError(f"asset {name!r} conflicts with an existing file")
++    except FileNotFoundError:
++        pass  # Nothing exists from here on.
++    except (OSError, UnicodeEncodeError) as exc:
++        raise CheckpointError(f"asset {name!r} cannot be written: {exc}") from exc
++    return target
++
++
++def _read_verified_assets(
++    path: Union[str, os.PathLike], key: Optional[bytes]
++) -> dict[str, bytes]:
++    """Return all assets of the package at ``path`` if every part of it is acceptable."""
++    path = os.fsdecode(path)
++    with open(path, "rb") as stream:
++        if not is_package(stream):
++            raise CheckpointError("only format 2 packages contain assets")
++        reader = PackageReader(stream)
++        manifest = read_manifest(reader, key)
++        load_tensors(reader, manifest, os.path.dirname(path), LoadState(key))
++        return dict(read_assets(reader, manifest))
+ 
+ 
+ def export_assets(
+@@ -22,20 +66,18 @@ def export_assets(
+     """Write the assets of the package at ``path`` below the directory ``dest``.
+ 
+     The directory is created if necessary. Returns the sorted asset paths.
++    Raises CheckpointError if any part of the package or its bases is not
++    acceptable. If this raises, the directory is as it was before.
+     """
+-    if not zipfile.is_zipfile(path):
+-        raise CheckpointError("only format 2 packages contain assets")
+-    root = os.path.abspath(dest)
+-    with PackageReader(path, key) as reader:
+-        verify_package(reader)
+-        names = sorted(read_manifest(reader).assets)
+-        os.makedirs(root, exist_ok=True)
+-        for name in names:
+-            target = os.path.abspath(os.path.join(root, name))
+-            if not target.startswith(root):
+-                raise CheckpointError(f"asset {name!r} is outside the destination")
+-            data = reader.read(ASSET_PREFIX + name, MAX_ASSET_BYTES)
+-            os.makedirs(os.path.dirname(target), exist_ok=True)
+-            with open(target, "wb") as stream:
+-                stream.write(data)
+-    return names
++    assets = _read_verified_assets(path, key)
++    root = os.path.abspath(os.fsdecode(dest))
++    with DirectoryUpdate(root) as update:
++        targets = {name: _check_target(root, name) for name in assets}
++        for name, data in assets.items():
++            # One level at a time: os.makedirs is recursive, and paths can be deep.
++            directory = root
++            for part in name.split("/")[:-1]:
++                directory = os.path.join(directory, part)
++                update.make_directory(directory)
++            update.write(targets[name], data)
++    return list(assets)
+diff --git a/tensorforge/cache.py b/tensorforge/cache.py
+index 997851f..193b493 100644
+--- a/tensorforge/cache.py
++++ b/tensorforge/cache.py
+@@ -2,32 +2,83 @@
+ 
+ from __future__ import annotations
+ 
++import hashlib
++import json
+ import os
+-from typing import Optional, Union
++import shutil
++import struct
++from contextlib import suppress
++from typing import Optional, Sequence, Union
++
++from .codecs import count_unknown_sizes
++from .fileio import open_regular, replace_file
++
++
++def cache_key(encoded: bytes, codecs: Sequence[str], nbytes: int, sha256: str) -> str:
++    """Return the key of a storage, which covers everything its validity depends on."""
++    parts = [hashlib.sha256(encoded).hexdigest(), list(codecs), nbytes, sha256]
++    return hashlib.sha256(json.dumps(parts).encode("ascii")).hexdigest()
++
++
++def _pack_sizes(key: str, sizes: Sequence[int]) -> bytes:
++    if not sizes:
++        return b""
++    packed = struct.pack(f"<{len(sizes)}I", *sizes)
++    return packed + hashlib.sha256(key.encode("ascii") + packed).digest()
+ 
+ 
+ class StorageCache:
+-    """Cache decoded storages in ``cache_dir``, keyed by their SHA-256."""
++    """Cache of storages that were decoded successfully.
++
++    An entry shows that one particular encoded member decodes to its content.
++    It is not used for the same content in another encoding, because that
++    encoding may be invalid.
++
++    The file ``<key>.bin`` holds the decoded bytes. Output sizes of decoding
++    steps that do not follow from the codecs come after them, with a checksum:
++    they count towards the work limit of a load.
++
++    The cache is only an optimisation, so no failure to use it is an error.
++    """
+ 
+     def __init__(self, cache_dir: Union[str, os.PathLike]) -> None:
+-        self.cache_dir = os.fspath(cache_dir)
+-        os.makedirs(self.cache_dir, exist_ok=True)
++        self.cache_dir = os.fsdecode(cache_dir)
++        with suppress(OSError):
++            os.makedirs(self.cache_dir, exist_ok=True)
++
++    def _entry_path(self, key: str) -> str:
++        return os.path.join(self.cache_dir, f"{key}.bin")
+ 
+-    def _entry_path(self, sha256: str) -> str:
+-        return os.path.join(self.cache_dir, f"{sha256}.bin")
++    def get(
++        self, key: str, codecs: Sequence[str], nbytes: int, sha256: str
++    ) -> Optional[tuple[bytes, list[int]]]:
++        """Return the storage and the output sizes of its decoding steps.
+ 
+-    def get(self, sha256: str) -> Optional[bytes]:
+-        """Return the cached storage, or None if there is no entry for it."""
++        Returns None if there is no intact entry.
++        """
++        unknown = count_unknown_sizes(codecs)
++        tail_bytes = len(_pack_sizes(key, [0] * unknown))
+         try:
+-            with open(self._entry_path(sha256), "rb") as stream:
+-                return stream.read()
+-        except FileNotFoundError:
++            with open_regular(self._entry_path(key)) as stream:
++                data = stream.read(nbytes)
++                tail = stream.read(tail_bytes + 1)
++        except OSError:
++            return None
++        if len(tail) != tail_bytes or hashlib.sha256(data).hexdigest() != sha256:
++            return None
++        sizes = list(struct.unpack_from(f"<{unknown}I", tail))
++        if tail != _pack_sizes(key, sizes):
+             return None
++        return data, sizes + [nbytes] * (len(codecs) - unknown)
+ 
+-    def put(self, sha256: str, data: bytes) -> None:
+-        """Store ``data`` under its digest."""
+-        with open(self._entry_path(sha256), "wb") as stream:
+-            stream.write(data)
++    def put(self, key: str, codecs: Sequence[str], data: bytes, sizes: Sequence[int]) -> None:
++        """Store a decoded storage with the output sizes of its decoding steps."""
++        path = self._entry_path(key)
++        content = data + _pack_sizes(key, sizes[: count_unknown_sizes(codecs)])
++        with suppress(OSError):
++            if os.path.isdir(path) and not os.path.islink(path):
++                shutil.rmtree(path)
++            replace_file(path, content)
+ 
+     def purge(self) -> int:
+         """Delete all entries and return how many there were."""
+diff --git a/tensorforge/codecs.py b/tensorforge/codecs.py
+index 19772a2..8b562f2 100644
+--- a/tensorforge/codecs.py
++++ b/tensorforge/codecs.py
+@@ -5,22 +5,34 @@ from __future__ import annotations
+ import struct
+ import zlib
+ from itertools import accumulate, groupby
+-from typing import Callable, Iterable
++from operator import mul
++from typing import Any, Callable, Sequence
+ 
+ from .errors import CheckpointError
++from .limits import MAX_CODECS, MAX_STORAGE_BYTES
+ 
+ _RLE_RECORD = struct.Struct("<IB")
++_RLE_BATCH = 4096
++_SINGLE_BYTES = [bytes((value,)) for value in range(256)]
+ 
+ 
+ def _zlib_encode(data: bytes) -> bytes:
+     return zlib.compress(data, 6)
+ 
+ 
+-def _zlib_decode(data: bytes) -> bytes:
++def _zlib_decode(data: bytes, limit: int) -> bytes:
++    stream = zlib.decompressobj()
+     try:
+-        return zlib.decompress(data)
++        out = stream.decompress(data, limit + 1)
+     except zlib.error as exc:
+         raise CheckpointError(f"invalid zlib stream: {exc}") from exc
++    if len(out) > limit:
++        raise CheckpointError(f"zlib stream decodes to more than {limit} bytes")
++    if not stream.eof:
++        raise CheckpointError("truncated zlib stream")
++    if stream.unused_data:
++        raise CheckpointError("data after the end of the zlib stream")
++    return out
+ 
+ 
+ def _rle_encode(data: bytes) -> bytes:
+@@ -29,12 +41,18 @@ def _rle_encode(data: bytes) -> bytes:
+     )
+ 
+ 
+-def _rle_decode(data: bytes) -> bytes:
++def _rle_decode(data: bytes, limit: int) -> bytes:
+     if len(data) % _RLE_RECORD.size:
+         raise CheckpointError("truncated rle record")
+     out = bytearray()
+-    for count, value in _RLE_RECORD.iter_unpack(data):
+-        out += bytes((value,)) * count
++    # Millions of records can be tiny, so they are not handled one by one.
++    for start in range(0, len(data), _RLE_BATCH * _RLE_RECORD.size):
++        batch = data[start : start + _RLE_BATCH * _RLE_RECORD.size]
++        fields = struct.unpack("<" + "IB" * (len(batch) // _RLE_RECORD.size), batch)
++        counts, values = fields[::2], fields[1::2]
++        if sum(counts) > limit - len(out):
++            raise CheckpointError(f"rle records decode to more than {limit} bytes")
++        out += b"".join(map(mul, map(_SINGLE_BYTES.__getitem__, values), counts))
+     return bytes(out)
+ 
+ 
+@@ -42,8 +60,47 @@ def _delta_encode(data: bytes) -> bytes:
+     return bytes((cur - prev) & 0xFF for prev, cur in zip(b"\0" + data, data))
+ 
+ 
+-def _delta_decode(data: bytes) -> bytes:
+-    return bytes(accumulate(data, lambda prev, step: (prev + step) & 0xFF))
++def _add_bytes(left: bytes, right: bytes, subtract: bool = False) -> bytes:
++    """Add or subtract two equally long strings byte by byte, modulo 256.
++
++    All bytes are handled at once as one large integer. The top bit of every
++    byte is kept out of the sum, where it stops carries, and added separately.
++    """
++    size = len(left)
++    a, b = int.from_bytes(left, "little"), int.from_bytes(right, "little")
++    top = int.from_bytes(b"\x80" * size, "little")
++    rest = int.from_bytes(b"\x7f" * size, "little")
++    if subtract:
++        result = ((a | top) - (b & rest)) ^ ((a ^ b ^ top) & top)
++    else:
++        result = ((a & rest) + (b & rest)) ^ ((a ^ b) & top)
++    return result.to_bytes(size, "little")
++
++
++def _running_sums(data: bytes) -> bytes:
++    """Return the sums, modulo 256, of the first 1, 2, 3... bytes of ``data``.
++
++    The running sums over pairs of bytes give every second result; the others
++    differ from those by one input byte. For large inputs this is several times
++    faster than adding up the bytes one by one.
++    """
++    if len(data) < 4096:
++        return bytes(map((0xFF).__and__, accumulate(data)))
++    if len(data) % 2:
++        sums = _running_sums(data[:-1])
++        return sums + _SINGLE_BYTES[(sums[-1] + data[-1]) & 0xFF]
++    second = data[1::2]
++    after_second = _running_sums(_add_bytes(data[::2], second))
++    out = bytearray(len(data))
++    out[::2] = _add_bytes(after_second, second, subtract=True)
++    out[1::2] = after_second
++    return bytes(out)
++
++
++def _delta_decode(data: bytes, limit: int) -> bytes:
++    if len(data) > limit:
++        raise CheckpointError(f"delta decodes to more than {limit} bytes")
++    return _running_sums(data)
+ 
+ 
+ ENCODERS: dict[str, Callable[[bytes], bytes]] = {
+@@ -52,31 +109,66 @@ ENCODERS: dict[str, Callable[[bytes], bytes]] = {
+     "delta": _delta_encode,
+ }
+ 
+-DECODERS: dict[str, Callable[[bytes], bytes]] = {
++DECODERS: dict[str, Callable[[bytes, int], bytes]] = {
+     "zlib": _zlib_decode,
+     "rle": _rle_decode,
+     "delta": _delta_decode,
+ }
+ 
+ 
+-def encode(data: bytes, codecs: Iterable[str]) -> bytes:
+-    """Apply ``codecs`` to ``data`` in order."""
++def check_codecs(codecs: Any) -> list[str]:
++    """Validate the codec list of a storage entry."""
++    if not isinstance(codecs, list) or len(codecs) > MAX_CODECS:
++        raise CheckpointError(f"codecs must be a list of at most {MAX_CODECS} names")
++    for codec in codecs:
++        if not isinstance(codec, str) or codec not in DECODERS:
++            raise CheckpointError("unknown codec")
++    return codecs
++
++
++def encode(data: bytes, codecs: Sequence[str]) -> tuple[bytes, int]:
++    """Apply ``codecs`` to ``data`` in order.
++
++    Returns the encoded bytes and the work of a reader that decodes them.
++    """
++    work = len(data)
+     for codec in codecs:
+-        if codec not in ENCODERS:
+-            raise CheckpointError(f"unknown codec {codec!r}")
+         data = ENCODERS[codec](data)
+-    return data
++        if len(data) > MAX_STORAGE_BYTES:
++            raise CheckpointError(f"encoded storage is larger than {MAX_STORAGE_BYTES} bytes")
++        work += len(data)
++    return data, work
+ 
+ 
+-def decode(data: bytes, codecs: Iterable[str], nbytes: int) -> bytes:
++def decode(
++    data: bytes, codecs: Sequence[str], nbytes: int, max_work: int
++) -> tuple[bytes, list[int]]:
+     """Undo ``codecs``, given in the order the writer applied them.
+ 
+-    ``nbytes`` is the size the decoded storage must have.
++    ``nbytes`` is the size the decoded storage must have. No step produces
++    more than MAX_STORAGE_BYTES, the last one no more than ``nbytes``, and all
++    together no more than ``max_work``. Returns the decoded storage and the
++    output sizes of the steps.
+     """
+-    for codec in reversed(list(codecs)):
+-        if codec not in DECODERS:
+-            raise CheckpointError(f"unknown codec {codec!r}")
+-        data = DECODERS[codec](data)
++    sizes: list[int] = []
++    for codec in reversed(codecs):
++        limit = nbytes if len(sizes) == len(codecs) - 1 else MAX_STORAGE_BYTES
++        data = DECODERS[codec](data, min(limit, max_work - sum(sizes)))
++        sizes.append(len(data))
+     if len(data) != nbytes:
+         raise CheckpointError(f"storage decodes to {len(data)} bytes, expected {nbytes}")
+-    return data
++    return data, sizes
++
++
++def count_unknown_sizes(codecs: Sequence[str]) -> int:
++    """Return how many decoding steps have an output size that depends on the data.
++
++    These are the first ones. The last step must give the decoded size, and so
++    must the steps before it that are only followed by delta decoding.
++    """
++    unknown = max(len(codecs) - 1, 0)
++    for codec in codecs[:unknown]:
++        if codec != "delta":
++            break
++        unknown -= 1
++    return unknown
+diff --git b/tensorforge/fileio.py b/tensorforge/fileio.py
+new file mode 100644
+index 0000000..424fb05
+--- /dev/null
++++ b/tensorforge/fileio.py
+@@ -0,0 +1,185 @@
++"""Opening and replacing files in directories that others use as well."""
++
++from __future__ import annotations
++
++import errno
++import os
++import secrets
++import stat
++from contextlib import contextmanager, suppress
++from typing import BinaryIO, Iterator, Optional
++
++try:
++    import fcntl
++except ImportError:  # Not a POSIX system.
++    fcntl = None
++
++_OPEN_FLAGS = getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0)
++_LOCK_ATTEMPTS = 100
++
++
++def open_regular(path: str) -> BinaryIO:
++    """Open a regular file for reading; raises OSError if it is a link or anything else."""
++    stream = open(path, "rb", opener=lambda name, flags: os.open(name, flags | _OPEN_FLAGS))
++    if not stat.S_ISREG(os.fstat(stream.fileno()).st_mode):
++        stream.close()
++        raise OSError(errno.EINVAL, "not a regular file", path)
++    return stream
++
++
++def _temporary_name(path: str) -> str:
++    return os.path.join(os.path.dirname(path), f".tensorforge-{secrets.token_hex(8)}.tmp")
++
++
++def _remove(path: str) -> None:
++    with suppress(OSError):
++        os.unlink(path)
++
++
++@contextmanager
++def replacing(path: str) -> Iterator[BinaryIO]:
++    """Open a temporary file that becomes ``path`` if the block succeeds.
++
++    An existing file or link of that name is replaced, never written through,
++    and a partially written file is never visible under that name.
++    """
++    temporary = _temporary_name(path)
++    # Mode "x" fails if the name exists, even as a dangling symbolic link.
++    stream = open(temporary, "x+b")
++    try:
++        with stream:
++            yield stream
++        os.replace(temporary, path)
++    except BaseException:
++        _remove(temporary)
++        raise
++
++
++def replace_file(path: str, data: bytes) -> None:
++    """Make ``path`` a new regular file that contains ``data``."""
++    with replacing(path) as stream:
++        stream.write(data)
++
++
++class DirectoryUpdate:
++    """Context manager that writes several files below ``root``, or none of them.
++
++    The files appear when the block ends. If it raises, or a file cannot be put
++    in place, everything is undone, including the creation of ``root``. Updates
++    of the same directory wait for each other, also across processes.
++    """
++
++    def __init__(self, root: str) -> None:
++        self._root = root
++        self._lock: Optional[int] = None
++        self._directories: list[str] = []
++        self._staged: list[tuple[str, str]] = []
++        # Replaced paths with the name the previous file is kept under, if any.
++        self._replaced: list[tuple[str, Optional[str]]] = []
++
++    def __enter__(self) -> "DirectoryUpdate":
++        try:
++            for _ in range(_LOCK_ATTEMPTS):
++                # Another update can remove the directory again if it fails.
++                with suppress(FileNotFoundError):
++                    self._make_root()
++                    if self._acquire_lock():
++                        return self
++            raise OSError(errno.EBUSY, "directory keeps disappearing", self._root)
++        except BaseException:
++            self._undo()
++            raise
++
++    def __exit__(self, exc_type: Optional[type], *exc_info: object) -> None:
++        if exc_type is not None:
++            self._undo()
++            return
++        try:
++            self._commit()
++        except BaseException:
++            self._undo()
++            raise
++        self._release_lock()
++
++    def _make_root(self) -> None:
++        missing = [self._root]
++        while not os.path.lexists(missing[-1]):
++            missing.append(os.path.dirname(missing[-1]))
++        for path in reversed(missing):
++            self.make_directory(path)
++
++    def _acquire_lock(self) -> bool:
++        """Lock the root directory; returns False if it has been removed meanwhile."""
++        if fcntl is None:
++            return True
++        self._lock = os.open(self._root, os.O_RDONLY)
++        with suppress(OSError):  # Not every file system has locks.
++            fcntl.flock(self._lock, fcntl.LOCK_EX)
++        with suppress(FileNotFoundError):
++            if os.path.samestat(os.fstat(self._lock), os.stat(self._root)):
++                return True
++        self._release_lock()
++        return False
++
++    def _release_lock(self) -> None:
++        if self._lock is not None:
++            # Closing is not enough if the process has been forked meanwhile.
++            with suppress(OSError):
++                fcntl.flock(self._lock, fcntl.LOCK_UN)
++            os.close(self._lock)
++            self._lock = None
++
++    def make_directory(self, path: str) -> None:
++        """Create the directory ``path`` unless it exists."""
++        try:
++            os.mkdir(path)
++        except FileExistsError:
++            # If it has been removed meanwhile, this raises FileNotFoundError.
++            if not stat.S_ISDIR(os.stat(path).st_mode):
++                raise
++        else:
++            self._directories.append(path)
++
++    def write(self, path: str, data: bytes) -> None:
++        """Stage ``data`` as the new content of the file ``path``."""
++        temporary = _temporary_name(path)
++        self._staged.append((temporary, path))
++        with open(temporary, "xb") as stream:
++            stream.write(data)
++
++    @staticmethod
++    def _keep(path: str) -> Optional[str]:
++        """Give the file ``path`` a second name; returns None if there is no such file."""
++        kept = _temporary_name(path)
++        try:
++            os.link(path, kept)
++        except FileNotFoundError:
++            return None
++        except OSError:
++            # No hard links here, so ``path`` is missing for a moment.
++            os.rename(path, kept)
++        return kept
++
++    def _commit(self) -> None:
++        for temporary, path in self._staged:
++            self._replaced.append((path, self._keep(path)))
++            os.replace(temporary, path)
++        for _, kept in self._replaced:
++            if kept is not None:
++                _remove(kept)
++
++    def _undo(self) -> None:
++        for path, kept in reversed(self._replaced):
++            if kept is None:
++                _remove(path)
++                continue
++            with suppress(OSError):
++                os.replace(kept, path)
++                # If both are still the same file, that did nothing.
++                _remove(kept)
++        for temporary, _ in self._staged:
++            _remove(temporary)
++        for path in reversed(self._directories):
++            with suppress(OSError):
++                os.rmdir(path)
++        self._release_lock()
+diff --git a/tensorforge/graph.py b/tensorforge/graph.py
+index 9eb55fb..6d37136 100644
+--- a/tensorforge/graph.py
++++ b/tensorforge/graph.py
+@@ -2,44 +2,119 @@
+ 
+ from __future__ import annotations
+ 
+-from typing import Any
++from typing import Any, Optional
+ 
+ from . import nn
+ from .errors import CheckpointError
+-from .limits import MAX_NODES
++from .limits import MAX_BLOCK_DEPTH, MAX_NODES
++
++# The operators of the format with their parameters, all of which are required.
++_OPERATORS: dict[str, tuple[type, frozenset[str]]] = {
++    "Linear": (nn.Linear, frozenset({"in_features", "out_features"})),
++    "LayerNorm": (nn.LayerNorm, frozenset({"normalized_shape"})),
++    "Dropout": (nn.Dropout, frozenset({"p"})),
++    "GELU": (nn.GELU, frozenset()),
++}
+ 
+ 
+ def build_layer(op: Any, params: Any) -> Any:
+     """Create the layer for an operator node."""
++    if not isinstance(op, str) or op not in _OPERATORS:
++        raise CheckpointError("node has an unknown operator")
++    layer, names = _OPERATORS[op]
++    if not isinstance(params, dict) or params.keys() != names:
++        raise CheckpointError(f"{op} takes exactly the parameters {sorted(names)}")
+     try:
+-        return getattr(nn, op)(**params)
+-    except (AttributeError, TypeError, ValueError) as exc:
+-        raise CheckpointError(f"invalid operator {op!r}: {exc}") from exc
+-
+-
+-def _expand(nodes: Any, blocks: dict[str, Any], layers: list[Any]) -> None:
+-    """Append the layers for ``nodes`` to ``layers``."""
+-    if not isinstance(nodes, list):
+-        raise CheckpointError("nodes must be given as a list")
+-    for node in nodes:
+-        if not isinstance(node, dict):
+-            raise CheckpointError("node must be an object")
+-        if "block" in node:
+-            if len(node) != 1:
+-                raise CheckpointError("a block reference has no other fields")
+-            if node["block"] not in blocks:
+-                raise CheckpointError(f"unknown block {node['block']!r}")
+-            _expand(blocks[node["block"]], blocks, layers)
+-        else:
+-            if "op" not in node or not node.keys() <= {"op", "params"}:
+-                raise CheckpointError("node must be an operator or a block reference")
+-            layers.append(build_layer(node["op"], node.get("params", {})))
+-
+-
+-def build_layers(graph: list[Any], blocks: dict[str, Any]) -> list[Any]:
++        return layer(**params)
++    except ValueError as exc:
++        raise CheckpointError(f"invalid {op}: {exc}") from exc
++
++
++def _parse_node(node: Any) -> Optional[str]:
++    """Validate the form of a node and return the block it refers to, if any."""
++    if not isinstance(node, dict):
++        raise CheckpointError("node must be an object")
++    if "block" in node:
++        if len(node) != 1:
++            raise CheckpointError("a block reference has no other fields")
++        if not isinstance(node["block"], str):
++            raise CheckpointError("a block reference must name a block")
++        return node["block"]
++    if "op" not in node or not node.keys() <= {"op", "params"}:
++        raise CheckpointError("node must be an operator or a block reference")
++    return None
++
++
++def _build_node(node: dict[str, Any]) -> Any:
++    return build_layer(node["op"], node.get("params", {}))
++
++
++def _check_blocks(blocks: dict[str, Any]) -> None:
++    """Validate all blocks, whether or not the graph uses them.
++
++    Each block is examined once, however often others refer to it.
++    """
++    depths: dict[str, int] = {}
++    active: set[str] = set()
++
++    def depth_of(name: str, level: int) -> int:
++        """Return how deep block references nest inside the block ``name``."""
++        if name in depths:
++            return depths[name]
++        if name not in blocks:
++            raise CheckpointError(f"unknown block {name!r}")
++        if name in active:
++            raise CheckpointError(f"block {name!r} contains itself")
++        # Bounds the recursion; ``level`` references lead to this block.
++        if level > MAX_BLOCK_DEPTH:
++            raise CheckpointError(f"blocks nest more than {MAX_BLOCK_DEPTH} deep")
++        nodes = blocks[name]
++        if not isinstance(nodes, list):
++            raise CheckpointError(f"block {name!r} must be a list of nodes")
++        active.add(name)
++        depth = 0
++        for node in nodes:
++            target = _parse_node(node)
++            if target is None:
++                _build_node(node)
++            else:
++                depth = max(depth, 1 + depth_of(target, level + 1))
++        active.remove(name)
++        if depth > MAX_BLOCK_DEPTH:
++            raise CheckpointError(f"blocks nest more than {MAX_BLOCK_DEPTH} deep")
++        depths[name] = depth
++        return depth
++
++    for name in blocks:
++        depth_of(name, 0)
++
++
++def build_layers(graph: Any, blocks: Any) -> list[Any]:
+     """Expand ``graph`` with the given blocks and return its layers in order."""
++    if not isinstance(graph, list):
++        raise CheckpointError("graph must be a list of nodes")
++    if not isinstance(blocks, dict):
++        raise CheckpointError("blocks must be an object")
++    _check_blocks(blocks)
++
+     layers: list[Any] = []
+-    _expand(graph, blocks, layers)
+-    if len(layers) > MAX_NODES:
+-        raise CheckpointError(f"graph has more than {MAX_NODES} nodes")
++    visited = 0
++
++    def expand(nodes: list[Any], depth: int) -> None:
++        nonlocal visited
++        for node in nodes:
++            visited += 1
++            if visited > MAX_NODES:
++                raise CheckpointError(f"graph has more than {MAX_NODES} nodes")
++            target = _parse_node(node)
++            if target is None:
++                layers.append(_build_node(node))
++                continue
++            if target not in blocks:
++                raise CheckpointError(f"unknown block {target!r}")
++            if depth >= MAX_BLOCK_DEPTH:
++                raise CheckpointError(f"blocks nest more than {MAX_BLOCK_DEPTH} deep")
++            expand(blocks[target], depth + 1)
++
++    expand(graph, 0)
+     return layers
+diff --git a/tensorforge/legacy.py b/tensorforge/legacy.py
+index bcd7f77..212b9c8 100644
+--- a/tensorforge/legacy.py
++++ b/tensorforge/legacy.py
+@@ -2,16 +2,55 @@
+ 
+ from __future__ import annotations
+ 
+-import os
+ import pickle
++import struct
++from collections import OrderedDict
+ from dataclasses import dataclass
+-from typing import Any, Union
++from typing import Any, BinaryIO, Callable
+ 
+ from .errors import CheckpointError
+ from .graph import build_layers
+-from .limits import MAX_LEGACY_BYTES
+-from .manifest import check_label
+-from .tensor import Tensor
++from .limits import MAX_LEGACY_BYTES, MAX_LEGACY_OPCODES
++from .manifest import check_label, check_text
++from .tensor import Tensor, _rebuild_tensor
++
++# The only two globals of the format.
++_GLOBALS: dict[tuple[str, str], Callable[..., Any]] = {
++    ("collections", "OrderedDict"): OrderedDict,
++    ("tensorforge.tensor", "_rebuild_tensor"): _rebuild_tensor,
++}
++
++# What unpickling damaged data raises. UnicodeDecodeError is a ValueError.
++_PICKLE_ERRORS = (
++    pickle.UnpicklingError,
++    struct.error,
++    AttributeError,
++    EOFError,
++    IndexError,
++    KeyError,
++    MemoryError,
++    OverflowError,
++    TypeError,
++    ValueError,
++)
++
++_REQUIRED_FIELDS = {"name", "version", "tensors"}
++_FIELDS = _REQUIRED_FIELDS | {"graph"}
++
++# Longer reads are checked against the file size first.
++_SMALL_READ = 2**16
++# No number that is written as text needs more.
++_MAX_NUMBER_BYTES = 2**16
++
++# Opcodes that only carry plain data or move it around.
++_DATA_OPCODES = (
++    "PROTO STOP MARK POP POP_MARK DUP "
++    "NONE NEWTRUE NEWFALSE INT BININT BININT1 BININT2 LONG LONG1 LONG4 BINFLOAT "
++    "STRING BINSTRING SHORT_BINSTRING BINBYTES SHORT_BINBYTES BINBYTES8 "
++    "UNICODE BINUNICODE SHORT_BINUNICODE BINUNICODE8 "
++    "EMPTY_TUPLE TUPLE TUPLE1 TUPLE2 TUPLE3 EMPTY_LIST LIST APPEND APPENDS EMPTY_DICT "
++    "PUT BINPUT LONG_BINPUT MEMOIZE GET BINGET LONG_BINGET GLOBAL STACK_GLOBAL"
++).split()
+ 
+ 
+ @dataclass(frozen=True)
+@@ -24,40 +63,154 @@ class LegacyContent:
+     layers: list[Any]
+ 
+ 
+-class CheckpointUnpickler(pickle.Unpickler):
+-    """Unpickler limited to the types that occur in checkpoints."""
++class CheckpointUnpickler(pickle._Unpickler):
++    """Unpickler limited to the types that occur in checkpoints.
+ 
+-    def find_class(self, module: str, name: str) -> Any:
+-        if module == "collections" or module.startswith("tensorforge"):
+-            return super().find_class(module, name)
+-        raise CheckpointError(f"checkpoint refers to unsupported type {module}.{name}")
++    This extends the Python implementation, because the C implementation can
++    neither leave out or count opcodes nor be kept from allocating whatever
++    size the file claims. Dictionary keys must be strings: hashing nested
++    tuples can take exponential time or exhaust the stack.
++    """
+ 
++    def __init__(self, stream: BinaryIO, size: int) -> None:
++        super().__init__(stream)
++        self._stream = stream
++        self._size = size
++        self._pairs_left = MAX_LEGACY_OPCODES
++        # What the inherited handlers of the opcodes use.
++        self.read = self._read
++        self.readline = stream.readline
++        self.stack: list[Any] = []
++        self.metastack: list[list[Any]] = []
++        self.append = self.stack.append
++        self.proto = 0
+ 
+-def read_legacy(path: Union[str, os.PathLike]) -> LegacyContent:
+-    """Read the format 1 checkpoint at ``path``."""
+-    with open(path, "rb") as stream:
+-        if os.fstat(stream.fileno()).st_size > MAX_LEGACY_BYTES:
+-            raise CheckpointError(f"checkpoint is larger than {MAX_LEGACY_BYTES} bytes")
++    def _read(self, size: int) -> bytes:
++        if size > _SMALL_READ and size > self._size - self._stream.tell():
++            raise EOFError("unexpected end of file")
++        return self._stream.read(size)
++
++    def load(self) -> Any:
+         try:
+-            content = CheckpointUnpickler(stream).load()
+-        except (pickle.UnpicklingError, EOFError) as exc:
+-            raise CheckpointError(f"not a checkpoint: {exc}") from exc
+-    if not isinstance(content, dict):
+-        raise CheckpointError("checkpoint must contain a dictionary")
++            for _ in range(MAX_LEGACY_OPCODES):
++                self.dispatch[self._stream.read(1)[0]](self)
++        except pickle._Stop as stop:
++            if self._stream.read(1):
++                raise CheckpointError("data after the end of the pickle") from None
++            return stop.value
++        raise CheckpointError(f"checkpoint has more than {MAX_LEGACY_OPCODES} opcodes")
++
++    def find_class(self, module: str, name: str) -> Any:
++        if (module, name) not in _GLOBALS:
++            raise CheckpointError(
++                f"checkpoint refers to unsupported global {module[:100]!r}, {name[:100]!r}"
++            )
++        return _GLOBALS[module, name]
++
++    def _load_frame(self) -> None:
++        # Frames only help to read ahead. Like the C implementation, this
++        # ignores where they end.
++        (size,) = struct.unpack("<Q", self.read(8))
++        if size > self._size - self._stream.tell():
++            raise EOFError("unexpected end of file")
+ 
+-    name = check_label("name", content["name"])
+-    version = check_label("version", content["version"])
++    def _load_float(self) -> None:
++        line = self._stream.readline(_MAX_NUMBER_BYTES)
++        self.append(float(line[:-1]))
+ 
+-    tensors = content["tensors"]
++    @staticmethod
++    def _set_items(target: Any, items: list[Any]) -> None:
++        if type(target) not in (dict, OrderedDict) or len(items) % 2:
++            raise CheckpointError("checkpoint sets items of something else than a dictionary")
++        for key, value in zip(items[::2], items[1::2]):
++            if type(key) is not str:
++                raise CheckpointError("dictionary keys must be strings")
++            target[key] = value
++
++    def _load_setitem(self) -> None:
++        value, key = self.stack.pop(), self.stack.pop()
++        self._set_items(self.stack[-1], [key, value])
++
++    def _load_setitems(self) -> None:
++        items = self.pop_mark()
++        self._set_items(self.stack[-1], items)
++
++    def _load_dict(self) -> None:
++        items = self.pop_mark()
++        target: dict[str, Any] = {}
++        self._set_items(target, items)
++        self.append(target)
++
++    def _load_reduce(self) -> None:
++        args = self.stack.pop()
++        function = self.stack[-1]
++        if type(args) is not tuple:
++            raise CheckpointError("call without an argument tuple")
++        if function is _rebuild_tensor:
++            self.stack[-1] = _rebuild_tensor(*args)
++        elif function is OrderedDict:
++            self.stack[-1] = self._make_ordered_dict(*args)
++        else:
++            raise CheckpointError("call of something else than a permitted global")
++
++    def _make_ordered_dict(self, pairs: Any = ()) -> OrderedDict[str, Any]:
++        """Create an OrderedDict, optionally from a sequence of pairs."""
++        if type(pairs) not in (list, tuple):
++            raise CheckpointError("OrderedDict takes a list of pairs")
++        # The same long list can be used again and again.
++        self._pairs_left -= len(pairs)
++        if self._pairs_left < 0:
++            raise CheckpointError("checkpoint contains too many pairs")
++        result: OrderedDict[str, Any] = OrderedDict()
++        for pair in pairs:
++            if type(pair) not in (list, tuple) or len(pair) != 2:
++                raise CheckpointError("OrderedDict takes a list of pairs")
++            self._set_items(result, list(pair))
++        return result
++
++    dispatch = {
++        getattr(pickle, opcode)[0]: pickle._Unpickler.dispatch[getattr(pickle, opcode)[0]]
++        for opcode in _DATA_OPCODES
++    }
++    dispatch[pickle.FRAME[0]] = _load_frame
++    dispatch[pickle.FLOAT[0]] = _load_float
++    dispatch[pickle.SETITEM[0]] = _load_setitem
++    dispatch[pickle.SETITEMS[0]] = _load_setitems
++    dispatch[pickle.DICT[0]] = _load_dict
++    dispatch[pickle.REDUCE[0]] = _load_reduce
++
++
++def _check_tensors(tensors: Any) -> dict[str, Tensor]:
+     if not isinstance(tensors, dict):
+         raise CheckpointError("tensors must be a dictionary")
+-    for key, tensor in tensors.items():
+-        if not isinstance(key, str) or not isinstance(tensor, Tensor):
+-            raise CheckpointError("tensors must map names to tensors")
++    for name, tensor in tensors.items():
++        check_text("tensor name", name)
++        # Only _rebuild_tensor, which checks everything, can have made it.
++        if type(tensor) is not Tensor:
++            raise CheckpointError(f"tensor {name[:100]!r} is not a tensor")
++    return dict(tensors)
++
+ 
++def read_legacy(stream: BinaryIO) -> LegacyContent:
++    """Read the format 1 checkpoint in ``stream``."""
++    size = stream.seek(0, 2)
++    if size > MAX_LEGACY_BYTES:
++        raise CheckpointError(f"checkpoint is larger than {MAX_LEGACY_BYTES} bytes")
++    stream.seek(0)
++    try:
++        content = CheckpointUnpickler(stream, size).load()
++    except CheckpointError:
++        raise
++    except _PICKLE_ERRORS as exc:
++        # The message of the exception can contain large parts of the file.
++        raise CheckpointError(f"not a checkpoint: {type(exc).__name__}") from exc
++    if not isinstance(content, dict):
++        raise CheckpointError("checkpoint must contain a dictionary")
++    if not _REQUIRED_FIELDS <= content.keys() <= _FIELDS:
++        raise CheckpointError("checkpoint has missing or unknown fields")
+     return LegacyContent(
+-        name=name,
+-        version=version,
+-        tensors=dict(tensors),
++        name=check_label("name", content["name"]),
++        version=check_label("version", content["version"]),
++        tensors=_check_tensors(content["tensors"]),
+         layers=build_layers(content.get("graph", []), {}),
+     )
+diff --git a/tensorforge/loader.py b/tensorforge/loader.py
+index 6aab6d9..12c56f0 100644
+--- a/tensorforge/loader.py
++++ b/tensorforge/loader.py
+@@ -4,20 +4,25 @@ from __future__ import annotations
+ 
+ import hashlib
+ import os
+-import zipfile
+ from dataclasses import dataclass, field
+-from typing import Any, Optional, Union
++from typing import Any, BinaryIO, Iterable, Optional, Union
+ 
+-from .archive import PackageReader
+-from .cache import StorageCache
++from .archive import PackageReader, is_package
++from .cache import StorageCache, cache_key
+ from .codecs import decode
+ from .errors import CheckpointError
+-from .graph import build_layers
++from .fileio import open_regular
+ from .legacy import read_legacy
+-from .limits import MAX_STORAGE_BYTES
+-from .manifest import Manifest, StorageEntry, read_manifest
+-from .signing import verify_package
+-from .tensor import Tensor, check_view
++from .limits import (
++    MAX_BASES,
++    MAX_STORAGE_BYTES,
++    MAX_TOTAL_STORAGE_BYTES,
++    MAX_TOTAL_WORK_BYTES,
++)
++from .manifest import Manifest, StorageEntry, read_assets, read_manifest
++from .tensor import Tensor
++
++_OPEN_ATTEMPTS = 5
+ 
+ 
+ @dataclass
+@@ -33,80 +38,129 @@ class Checkpoint:
+     format: int = 2
+ 
+ 
+-def _load_storage(
+-    reader: PackageReader, entry: StorageEntry, cache: Optional[StorageCache]
+-) -> bytes:
++@dataclass
++class LoadState:
++    """What a checkpoint and its bases have in common during one load."""
++
++    key: Optional[bytes] = None
++    cache: Optional[StorageCache] = None
++    bases: int = 0
++    storage_bytes: int = 0
++    work_left: int = MAX_TOTAL_WORK_BYTES
++
++    def add_storages(self, sizes: Iterable[int]) -> None:
++        self.storage_bytes += sum(sizes)
++        if self.storage_bytes > MAX_TOTAL_STORAGE_BYTES:
++            raise CheckpointError(f"storages are larger than {MAX_TOTAL_STORAGE_BYTES} bytes")
++
++    def add_work(self, sizes: Iterable[int]) -> None:
++        self.work_left -= sum(sizes)
++        if self.work_left < 0:
++            raise CheckpointError(f"storages take more than {MAX_TOTAL_WORK_BYTES} bytes of work")
++
++    def add_base(self) -> None:
++        self.bases += 1
++        if self.bases > MAX_BASES:
++            raise CheckpointError(f"checkpoint has more than {MAX_BASES} bases")
++
++
++def _load_storage(reader: PackageReader, entry: StorageEntry, state: LoadState) -> bytes:
+     """Return the decoded bytes of one storage, using the cache if there is one."""
+-    if not reader.has(entry.file):
+-        raise CheckpointError(f"package has no member {entry.file!r}")
+-    if cache is not None and entry.sha256 is not None:
+-        cached = cache.get(entry.sha256)
++    encoded = reader.read(entry.file, MAX_STORAGE_BYTES)
++    state.add_work([len(encoded)])
++    cache = state.cache
++    if cache is not None:
++        key = cache_key(encoded, entry.codecs, entry.nbytes, entry.sha256)
++        cached = cache.get(key, entry.codecs, entry.nbytes, entry.sha256)
+         if cached is not None:
+-            return cached
+-
+-    data = decode(reader.read(entry.file, MAX_STORAGE_BYTES), entry.codecs, entry.nbytes)
+-    if entry.sha256 is not None:
+-        if cache is not None:
+-            cache.put(entry.sha256, data)
+-        if hashlib.sha256(data).hexdigest() != entry.sha256:
+-            raise CheckpointError(f"digest of {entry.file!r} does not match")
++            data, sizes = cached
++            state.add_work(sizes)
++            return data
++
++    try:
++        data, sizes = decode(encoded, entry.codecs, entry.nbytes, state.work_left)
++    except CheckpointError as exc:
++        raise CheckpointError(f"{entry.file!r}: {exc}") from exc
++    state.add_work(sizes)
++    if hashlib.sha256(data).hexdigest() != entry.sha256:
++        raise CheckpointError(f"digest of {entry.file!r} does not match")
++    if cache is not None:
++        cache.put(key, entry.codecs, data, sizes)
+     return data
+ 
+ 
+-def _load_tensors(
+-    reader: PackageReader, manifest: Manifest, cache: Optional[StorageCache]
++def _open_base(directory: str, base: str) -> BinaryIO:
++    """Open the base package ``base``, which must really be in ``directory``."""
++    path = os.path.join(directory, base)
++    for attempt in range(_OPEN_ATTEMPTS):
++        resolved = os.path.realpath(path)
++        if os.path.dirname(resolved) != os.path.realpath(directory):
++            raise CheckpointError(f"base package {base!r} is a link to another directory")
++        try:
++            return open_regular(resolved)
++        except OSError as exc:
++            # It may have become a link since it was resolved.
++            if attempt == _OPEN_ATTEMPTS - 1:
++                raise CheckpointError(f"base package {base!r} cannot be opened: {exc}") from exc
++    raise AssertionError("unreachable")
++
++
++def _load_base(directory: str, base: str, state: LoadState) -> dict[str, Tensor]:
++    """Load the tensors of the base package called ``base``."""
++    state.add_base()
++    with _open_base(directory, base) as stream:
++        try:
++            return _load(stream, directory, state).tensors
++        except OSError as exc:
++            raise CheckpointError(f"base package {base!r} cannot be read: {exc}") from exc
++
++
++def load_tensors(
++    reader: PackageReader, manifest: Manifest, directory: str, state: LoadState
+ ) -> dict[str, Tensor]:
+-    """Decode the storages of a package and create its tensors."""
++    """Load the tensors of a package in ``directory`` and of its bases."""
++    state.add_storages(entry.nbytes for entry in manifest.storages.values())
++    tensors: dict[str, Tensor] = {}
++    if manifest.base is not None:
++        tensors.update(_load_base(directory, manifest.base, state))
+     storages = {
+-        storage_id: _load_storage(reader, entry, cache)
++        storage_id: _load_storage(reader, entry, state)
+         for storage_id, entry in manifest.storages.items()
+     }
+-    tensors: dict[str, Tensor] = {}
++    # The views were checked against the sizes of the storages with the manifest.
+     for name, entry in manifest.tensors.items():
+-        if entry.storage not in storages:
+-            raise CheckpointError(f"tensor {name!r} refers to unknown storage {entry.storage!r}")
+-        storage = storages[entry.storage]
+-        check_view(len(storage), entry.dtype, entry.shape, entry.strides, entry.offset)
+-        tensors[name] = Tensor(storage, entry.dtype, entry.shape, entry.strides, entry.offset)
++        tensors[name] = Tensor(
++            storages[entry.storage], entry.dtype, entry.shape, entry.strides, entry.offset
++        )
+     return tensors
+ 
+ 
+-def _load_base(path: str, base: str, cache: Optional[StorageCache]) -> dict[str, Tensor]:
+-    """Load the tensors of the base package that the package at ``path`` names."""
+-    base_path = os.path.join(os.path.dirname(path), base)
+-    if not os.path.isfile(base_path):
+-        raise CheckpointError(f"base package {base!r} not found")
+-    return _load(base_path, None, cache).tensors
+-
+-
+-def _load_package(
+-    path: str, key: Optional[bytes], cache: Optional[StorageCache]
+-) -> Checkpoint:
+-    """Load a format 2 package together with its bases."""
+-    with PackageReader(path, key) as reader:
+-        verified = verify_package(reader)
+-        manifest = read_manifest(reader)
+-        layers = build_layers(manifest.graph, manifest.blocks)
+-        tensors: dict[str, Tensor] = {}
+-        if manifest.base is not None:
+-            tensors.update(_load_base(path, manifest.base, cache))
+-        tensors.update(_load_tensors(reader, manifest, cache))
+-    return Checkpoint(
+-        name=manifest.name,
+-        version=manifest.version,
+-        title=manifest.title,
+-        tensors=tensors,
+-        layers=layers,
+-        verified=verified,
+-        format=2,
+-    )
+-
++def _load(stream: BinaryIO, directory: str, state: LoadState) -> Checkpoint:
++    """Load the checkpoint in ``stream``, a file in ``directory``, in whichever format it has.
+ 
+-def _load(path: str, key: Optional[bytes], cache: Optional[StorageCache]) -> Checkpoint:
+-    """Load the checkpoint at ``path`` in whichever format it has."""
+-    if zipfile.is_zipfile(path):
+-        return _load_package(path, key, cache)
+-    content = read_legacy(path)
++    The file may be replaced at any time, so it is never opened a second time.
++    """
++    if is_package(stream):
++        reader = PackageReader(stream)
++        manifest = read_manifest(reader, state.key)
++        for _ in read_assets(reader, manifest):
++            pass  # Only the checks matter here.
++        return Checkpoint(
++            name=manifest.name,
++            version=manifest.version,
++            title=manifest.title,
++            tensors=load_tensors(reader, manifest, directory, state),
++            layers=manifest.layers,
++            verified=manifest.verified,
++            format=2,
++        )
++    if state.key is not None:
++        raise CheckpointError("format 1 checkpoints are not signed")
++    content = read_legacy(stream)
++    storages = {id(tensor.storage): tensor.storage for tensor in content.tensors.values()}
++    sizes = [len(storage) for storage in storages.values()]
++    state.add_storages(sizes)
++    state.add_work(sizes)
+     return Checkpoint(
+         name=content.name,
+         version=content.version,
+@@ -126,9 +180,11 @@ def load_checkpoint(
+ ) -> Checkpoint:
+     """Load a checkpoint of either format.
+ 
+-    With ``key`` the signature of the package is verified. With ``cache_dir``
+-    decoded storages are kept in that directory and reused by later loads.
+-    Raises CheckpointError if the checkpoint is not acceptable.
++    With ``key`` the package and all of its bases must be signed with it.
++    With ``cache_dir`` decoded storages are kept in that directory and reused
++    by later loads. Raises CheckpointError if the checkpoint is not acceptable.
+     """
+-    cache = StorageCache(cache_dir) if cache_dir is not None else None
+-    return _load(os.fspath(path), key, cache)
++    path = os.fsdecode(path)
++    with open(path, "rb") as stream:
++        cache = StorageCache(cache_dir) if cache_dir is not None else None
++        return _load(stream, os.path.dirname(path), LoadState(key, cache))
+diff --git a/tensorforge/manifest.py b/tensorforge/manifest.py
+index 39e32c9..c846eec 100644
+--- a/tensorforge/manifest.py
++++ b/tensorforge/manifest.py
+@@ -2,20 +2,42 @@
+ 
+ from __future__ import annotations
+ 
++import hashlib
+ import json
+-import os
++import re
+ from dataclasses import dataclass
+-from typing import Any, Optional
++from typing import Any, Iterable, Iterator, NoReturn, Optional
+ 
+-from .archive import PackageReader
++from .archive import ASSET_PREFIX, PackageReader
++from .codecs import check_codecs
+ from .errors import CheckpointError
+-from .limits import MAX_LABEL_CHARS, MAX_MANIFEST_BYTES, MAX_STORAGE_BYTES, MAX_TITLE_CHARS
+-from .signing import MANIFEST_MEMBER
++from .graph import build_layers
++from .limits import (
++    MAX_ASSET_BYTES,
++    MAX_LABEL_CHARS,
++    MAX_MANIFEST_BYTES,
++    MAX_STORAGE_BYTES,
++    MAX_TITLE_CHARS,
++    MAX_TOTAL_ASSET_BYTES,
++)
++from .signing import MANIFEST_MEMBER, verify_package
++from .tensor import check_view
+ 
+ FORMAT_VERSION = 2
+ DEFAULT_TITLE = "{name} {version}"
+ STORAGE_PREFIX = "storages/"
+-ASSET_PREFIX = "assets/"
++
++_MANIFEST_FIELDS = frozenset(
++    "format name version title base storages tensors graph blocks assets".split()
++)
++_STORAGE_FIELDS = frozenset({"file", "codecs", "nbytes", "sha256"})
++_TENSOR_FIELDS = frozenset({"storage", "dtype", "shape", "strides", "offset"})
++
++_DIGEST = re.compile(r"[0-9a-f]{64}")
++# These are not characters, and strings with them cannot be written as UTF-8.
++_SURROGATE = re.compile("[\ud800-\udfff]")
++# Escaped braces, placeholders, and any other brace, which is an error.
++_TITLE_TOKEN = re.compile(r"\{\{|\}\}|\{name\}|\{version\}|[{}]")
+ 
+ 
+ @dataclass(frozen=True)
+@@ -25,7 +47,7 @@ class StorageEntry:
+     file: str
+     codecs: list[str]
+     nbytes: int
+-    sha256: Optional[str]
++    sha256: str
+ 
+ 
+ @dataclass(frozen=True)
+@@ -41,7 +63,10 @@ class TensorEntry:
+ 
+ @dataclass(frozen=True)
+ class Manifest:
+-    """The content of ``manifest.json`` with the title already rendered."""
++    """The content of ``manifest.json`` with title and graph already processed.
++
++    ``verified`` tells whether the manifest was signed with the caller's key.
++    """
+ 
+     name: str
+     version: str
+@@ -49,108 +74,229 @@ class Manifest:
+     base: Optional[str]
+     storages: dict[str, StorageEntry]
+     tensors: dict[str, TensorEntry]
+-    graph: list[Any]
+-    blocks: dict[str, Any]
++    layers: list[Any]
+     assets: dict[str, str]
++    verified: bool
++
++
++def check_text(field: str, value: str) -> str:
++    """Check that ``value`` consists of Unicode characters."""
++    if _SURROGATE.search(value):
++        raise CheckpointError(f"{field} contains an unpaired surrogate")
++    return value
+ 
+ 
+ def check_label(field: str, value: Any) -> str:
+     """Validate a checkpoint name or version."""
+     if not isinstance(value, str) or not 1 <= len(value) <= MAX_LABEL_CHARS:
+         raise CheckpointError(f"{field} must be a string of 1 to {MAX_LABEL_CHARS} characters")
+-    return value
++    return check_text(field, value)
+ 
+ 
+ def check_asset_path(path: str) -> str:
+     """Validate the path of an asset as it appears in a manifest."""
+-    if not path or path.startswith("/") or any(char in path for char in "\\:\0"):
++    if any(char in path for char in "\\:\0") or any(
++        part in ("", ".", "..") for part in path.split("/")
++    ):
+         raise CheckpointError(f"invalid asset path {path!r}")
+     return path
+ 
+ 
+ def check_base_name(base: Any) -> str:
+     """Validate the reference to a base package."""
+-    if not isinstance(base, str) or not base or os.path.isabs(base):
+-        raise CheckpointError("base must be a relative file name")
++    if (
++        not isinstance(base, str)
++        or base in ("", ".", "..")
++        or any(char in base for char in "/\\:\0")
++    ):
++        raise CheckpointError("base must be a plain file name")
+     return base
+ 
+ 
+-def render_title(template: Any, name: str, version: str, reader: PackageReader) -> str:
+-    """Fill in the title template of the package behind ``reader``."""
++def render_title(template: Any, name: str, version: str) -> str:
++    """Fill in a title template."""
+     if not isinstance(template, str):
+         raise CheckpointError("title must be a string")
+-    try:
+-        title = template.format(name=name, version=version, package=reader)
+-    except (KeyError, IndexError, ValueError) as exc:
+-        raise CheckpointError(f"invalid title template: {exc}") from exc
+-    if len(title) > MAX_TITLE_CHARS:
++    values = {"{{": "{", "}}": "}", "{name}": name, "{version}": version}
++    parts: list[str] = []
++    length = position = 0
++    for token in _TITLE_TOKEN.finditer(template):
++        if token[0] not in values:
++            raise CheckpointError("title has a brace that is not part of a placeholder")
++        parts += template[position : token.start()], values[token[0]]
++        length += len(parts[-2]) + len(parts[-1])
++        if length > MAX_TITLE_CHARS:
++            break
++        position = token.end()
++    parts.append(template[position:])
++    if length + len(parts[-1]) > MAX_TITLE_CHARS:
+         raise CheckpointError(f"title is longer than {MAX_TITLE_CHARS} characters")
+-    return title
++    return "".join(parts)
++
++
++def _is_digest(value: Any) -> bool:
++    return isinstance(value, str) and _DIGEST.fullmatch(value) is not None
+ 
+ 
+-def _parse_storage(storage_id: str, entry: dict[str, Any]) -> StorageEntry:
+-    file, codecs, nbytes = entry["file"], entry["codecs"], entry["nbytes"]
+-    if not isinstance(file, str) or not file.startswith(STORAGE_PREFIX):
+-        raise CheckpointError(f"storage {storage_id!r}: file must be under {STORAGE_PREFIX}")
+-    if not isinstance(codecs, list):
+-        raise CheckpointError(f"storage {storage_id!r}: codecs must be a list")
++def _require(entry: dict[str, Any], field: str, owner: str) -> Any:
++    if field not in entry:
++        raise CheckpointError(f"{owner} has no field {field!r}")
++    return entry[field]
++
++
++def _check_fields(entry: Any, allowed: frozenset[str], owner: str) -> None:
++    if not isinstance(entry, dict):
++        raise CheckpointError(f"{owner} must be an object")
++    if not entry.keys() <= allowed:
++        raise CheckpointError(f"{owner} has an unknown field")
++
++
++def _get_object(raw: dict[str, Any], field: str) -> dict[str, Any]:
++    value = raw.get(field, {})
++    if not isinstance(value, dict):
++        raise CheckpointError(f"{field} must be an object")
++    return value
++
++
++def _parse_storage(storage_id: str, entry: Any) -> StorageEntry:
++    owner = f"storage {storage_id!r}"
++    _check_fields(entry, _STORAGE_FIELDS, owner)
++    file, codecs, nbytes, sha256 = (
++        _require(entry, field, owner) for field in ("file", "codecs", "nbytes", "sha256")
++    )
++    if not isinstance(file, str) or not file.startswith(STORAGE_PREFIX) or file == STORAGE_PREFIX:
++        raise CheckpointError(f"{owner}: file must be under {STORAGE_PREFIX}")
++    try:
++        check_codecs(codecs)
++    except CheckpointError as exc:
++        raise CheckpointError(f"{owner}: {exc}") from exc
+     if type(nbytes) is not int or not 0 <= nbytes <= MAX_STORAGE_BYTES:
+-        raise CheckpointError(f"storage {storage_id!r}: invalid nbytes")
+-    return StorageEntry(file, codecs, nbytes, entry.get("sha256"))
++        raise CheckpointError(f"{owner}: invalid nbytes")
++    if not _is_digest(sha256):
++        raise CheckpointError(f"{owner}: sha256 must be 64 lowercase hex digits")
++    return StorageEntry(file, codecs, nbytes, sha256)
+ 
+ 
+-def _parse_tensor(entry: dict[str, Any]) -> TensorEntry:
+-    # The view itself is checked against its storage by check_view().
++def _parse_tensor(name: str, entry: Any, storages: dict[str, StorageEntry]) -> TensorEntry:
++    owner = f"tensor {name!r}"
++    _check_fields(entry, _TENSOR_FIELDS, owner)
++    storage, dtype, shape = (
++        _require(entry, field, owner) for field in ("storage", "dtype", "shape")
++    )
++    if not isinstance(storage, str) or storage not in storages:
++        raise CheckpointError(f"{owner} refers to an unknown storage")
+     strides = entry.get("strides")
+     if strides is None and "strides" in entry:
+-        raise CheckpointError("strides must be a list")
+-    return TensorEntry(
+-        storage=entry["storage"],
+-        dtype=entry["dtype"],
+-        shape=entry["shape"],
+-        strides=strides,
+-        offset=entry.get("offset", 0),
+-    )
++        raise CheckpointError(f"{owner}: strides must be a list")
++    offset = entry.get("offset", 0)
++    # The decoded storage is later required to have exactly ``nbytes`` bytes.
++    try:
++        check_view(storages[storage].nbytes, dtype, shape, strides, offset)
++    except CheckpointError as exc:
++        raise CheckpointError(f"{owner}: {exc}") from exc
++    return TensorEntry(storage, dtype, shape, strides, offset)
++
++
++def _reject_constant(constant: str) -> NoReturn:
++    raise CheckpointError(f"manifest is not valid JSON: {constant}")
+ 
+ 
+-def read_manifest(reader: PackageReader) -> Manifest:
+-    """Read and validate the manifest of an open package."""
+-    text = reader.read(MANIFEST_MEMBER, MAX_MANIFEST_BYTES).decode("utf-8")
++def _unique_object(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
++    result = dict(pairs)
++    if len(result) != len(pairs):
++        raise CheckpointError("manifest has an object with a repeated key")
++    return result
++
++
++def _parse_json(payload: bytes) -> dict[str, Any]:
+     try:
+-        raw = json.loads(text)
+-    except json.JSONDecodeError as exc:
++        raw = json.loads(
++            payload.decode("utf-8"),
++            parse_constant=_reject_constant,
++            object_pairs_hook=_unique_object,
++        )
++        check_text("manifest", json.dumps(raw, ensure_ascii=False))
++    except CheckpointError:
++        raise
++    except (ValueError, RecursionError) as exc:
++        # ValueError covers bad UTF-8, bad syntax and integers that are too long.
+         raise CheckpointError(f"manifest is not valid JSON: {exc}") from exc
+-    if not isinstance(raw, dict):
+-        raise CheckpointError("manifest must be an object")
+-    if type(raw["format"]) is not int or raw["format"] != FORMAT_VERSION:
+-        raise CheckpointError(f"unsupported format {raw['format']!r}")
+-
+-    name = check_label("name", raw["name"])
+-    version = check_label("version", raw["version"])
+-
+-    graph = raw.get("graph", [])
+-    if not isinstance(graph, list):
+-        raise CheckpointError("graph must be a list")
+-    blocks = raw.get("blocks", {})
+-    if not isinstance(blocks, dict):
+-        raise CheckpointError("blocks must be an object")
+-
+-    assets = {check_asset_path(path): digest for path, digest in raw.get("assets", {}).items()}
+-    for path in assets:
+-        if not reader.has(ASSET_PREFIX + path):
+-            raise CheckpointError(f"asset {path!r} is missing from the package")
++    _check_fields(raw, _MANIFEST_FIELDS, "manifest")
++    return raw
++
++
++def _check_asset_tree(paths: Iterable[str]) -> None:
++    """Check that no asset path is a directory of another one."""
++    # NUL does not occur in paths and sorts first, so with it as the separator
++    # a path is directly followed by the paths below it.
++    ordered = sorted(path.replace("/", "\0") for path in paths)
++    for path, following in zip(ordered, ordered[1:]):
++        if following.startswith(path + "\0"):
++            raise CheckpointError("an asset path is a directory of another one")
++
++
++def _parse_assets(raw: dict[str, Any], reader: PackageReader) -> dict[str, str]:
++    """Validate the asset list and compare it with the members of the package."""
++    assets = _get_object(raw, "assets")
++    for path, digest in assets.items():
++        check_asset_path(path)
++        if not _is_digest(digest):
++            raise CheckpointError(f"asset {path!r}: digest must be 64 lowercase hex digits")
++        reader.check(ASSET_PREFIX + path, MAX_ASSET_BYTES)
++    # All listed assets exist, and member names are unique.
++    if reader.asset_count != len(assets):
++        raise CheckpointError("package has an asset that is not listed in the manifest")
++    _check_asset_tree(assets)
++    return assets
++
++
++def read_assets(reader: PackageReader, manifest: Manifest) -> Iterator[tuple[str, bytes]]:
++    """Yield the path and content of every asset, checking sizes and digests."""
++    total = 0
++    for name, digest in sorted(manifest.assets.items()):
++        data = reader.read(ASSET_PREFIX + name, MAX_ASSET_BYTES)
++        total += len(data)
++        if total > MAX_TOTAL_ASSET_BYTES:
++            raise CheckpointError(f"assets are larger than {MAX_TOTAL_ASSET_BYTES} bytes")
++        if hashlib.sha256(data).hexdigest() != digest:
++            raise CheckpointError(f"digest of asset {name!r} does not match")
++        yield name, data
++
++
++def read_manifest(reader: PackageReader, key: Optional[bytes]) -> Manifest:
++    """Read and validate the manifest of an open package.
++
++    With ``key`` the package must be signed with it. The signature is checked
++    on the same bytes that are parsed, before they are parsed.
++    """
++    payload = reader.read(MANIFEST_MEMBER, MAX_MANIFEST_BYTES)
++    verified = verify_package(reader, payload, key)
++    raw = _parse_json(payload)
++
++    version_number = _require(raw, "format", "manifest")
++    if type(version_number) is not int or version_number != FORMAT_VERSION:
++        raise CheckpointError("unsupported format")
++    name = check_label("name", _require(raw, "name", "manifest"))
++    version = check_label("version", _require(raw, "version", "manifest"))
++
++    storages = {
++        storage_id: _parse_storage(storage_id, entry)
++        for storage_id, entry in _get_object(raw, "storages").items()
++    }
++    for entry in storages.values():
++        reader.check(entry.file, MAX_STORAGE_BYTES)
+ 
+     return Manifest(
+         name=name,
+         version=version,
+-        title=render_title(raw.get("title", DEFAULT_TITLE), name, version, reader),
++        title=render_title(raw.get("title", DEFAULT_TITLE), name, version),
+         base=check_base_name(raw["base"]) if "base" in raw else None,
+-        storages={
+-            storage_id: _parse_storage(storage_id, entry)
+-            for storage_id, entry in raw.get("storages", {}).items()
++        storages=storages,
++        tensors={
++            tensor: _parse_tensor(tensor, entry, storages)
++            for tensor, entry in _get_object(raw, "tensors").items()
+         },
+-        tensors={key: _parse_tensor(entry) for key, entry in raw.get("tensors", {}).items()},
+-        graph=graph,
+-        blocks=blocks,
+-        assets=assets,
++        layers=build_layers(raw.get("graph", []), raw.get("blocks", {})),
++        assets=_parse_assets(raw, reader),
++        verified=verified,
+     )
+diff --git a/tensorforge/nn.py b/tensorforge/nn.py
+index 7a10de1..1e2387b 100644
+--- a/tensorforge/nn.py
++++ b/tensorforge/nn.py
+@@ -11,7 +11,11 @@ from .limits import MAX_FEATURES
+ 
+ 
+ def _check_features(label: str, value: int) -> None:
+-    if not isinstance(value, int) or not 1 <= value <= MAX_FEATURES:
++    if (
++        not isinstance(value, int)
++        or isinstance(value, bool)
++        or not 1 <= value <= MAX_FEATURES
++    ):
+         raise ValueError(f"{label} must be an integer from 1 to {MAX_FEATURES}")
+ 
+ 
+@@ -44,9 +48,10 @@ class Dropout:
+     p: float
+ 
+     def __post_init__(self) -> None:
+-        if not isinstance(self.p, (int, float)):
++        if not isinstance(self.p, (int, float)) or isinstance(self.p, bool):
+             raise ValueError("p must be a number")
+-        if self.p < 0 or self.p >= 1:
++        # Written so that NaN, for which every comparison is false, fails.
++        if not 0 <= self.p < 1:
+             raise ValueError("p must be at least 0 and less than 1")
+ 
+ 
+diff --git a/tensorforge/signing.py b/tensorforge/signing.py
+index dfbbb9d..690d3af 100644
+--- a/tensorforge/signing.py
++++ b/tensorforge/signing.py
+@@ -4,15 +4,17 @@ from __future__ import annotations
+ 
+ import hashlib
+ import hmac
++import re
++from typing import Optional
+ 
+ from .archive import PackageReader
+ from .errors import CheckpointError
+-from .limits import MAX_MANIFEST_BYTES
+ 
+ MANIFEST_MEMBER = "manifest.json"
+ SIGNATURE_MEMBER = "manifest.sig"
+ 
+ _PREFIX = b"hmac-sha256:"
++_SIGNATURE = re.compile(_PREFIX + rb"([0-9a-f]{64})\n?")
+ _MAX_SIGNATURE_BYTES = 256
+ 
+ 
+@@ -24,25 +26,23 @@ def sign(manifest: bytes, key: bytes) -> bytes:
+ 
+ def verify(manifest: bytes, signature: bytes, key: bytes) -> bool:
+     """Check the content of ``manifest.sig`` against the manifest bytes."""
+-    if not signature.startswith(_PREFIX):
++    match = _SIGNATURE.fullmatch(signature)
++    if match is None:
+         return False
+-    given = signature[len(_PREFIX) :].removesuffix(b"\n")
+     expected = hmac.new(key, manifest, hashlib.sha256).hexdigest().encode("ascii")
+-    return hmac.compare_digest(expected[: len(given)], given)
++    return hmac.compare_digest(expected, match[1])
+ 
+ 
+-def verify_package(reader: PackageReader) -> bool:
+-    """Verify the signature of an open package with the key of its reader.
++def verify_package(reader: PackageReader, manifest: bytes, key: Optional[bytes]) -> bool:
++    """Verify the signature of an open package whose manifest bytes are ``manifest``.
+ 
+-    Returns True if the package is signed with the key and False if there is
+-    nothing to verify. Raises CheckpointError if the signature does not match.
++    Returns False without a key, which means that the signature is ignored.
++    With a key, raises CheckpointError unless the package is signed with it.
+     """
+-    if reader.key is None or not reader.has(SIGNATURE_MEMBER):
++    if key is None:
+         return False
+-    signature = reader.read(SIGNATURE_MEMBER, _MAX_SIGNATURE_BYTES)
+-    for info in reader.members():
+-        if info.filename == MANIFEST_MEMBER:
+-            if not verify(reader.read(info, MAX_MANIFEST_BYTES), signature, reader.key):
+-                raise CheckpointError("package signature does not match")
+-            return True
+-    raise CheckpointError(f"package has no {MANIFEST_MEMBER}")
++    if not reader.has(SIGNATURE_MEMBER):
++        raise CheckpointError("package is not signed")
++    if not verify(manifest, reader.read(SIGNATURE_MEMBER, _MAX_SIGNATURE_BYTES), key):
++        raise CheckpointError("package signature does not match")
++    return True
+diff --git a/tensorforge/tensor.py b/tensorforge/tensor.py
+index 3421d81..e7a691d 100644
+--- a/tensorforge/tensor.py
++++ b/tensorforge/tensor.py
+@@ -6,7 +6,7 @@ from math import prod
+ from typing import Any, Iterable, Optional
+ 
+ from .errors import CheckpointError
+-from .limits import MAX_RANK
++from .limits import MAX_RANK, MAX_STORAGE_BYTES, MAX_TENSOR_BYTES
+ 
+ DTYPE_SIZES: dict[str, int] = {
+     "float32": 4,
+@@ -16,6 +16,9 @@ DTYPE_SIZES: dict[str, int] = {
+     "uint8": 1,
+ }
+ 
++# An unsigned memoryview format for every element size.
++_ELEMENT_FORMATS = {1: "B", 2: "H", 4: "I", 8: "Q"}
++
+ 
+ def contiguous_strides(shape: Iterable[int]) -> tuple[int, ...]:
+     """Return row-major strides, in elements, for ``shape``."""
+@@ -27,6 +30,17 @@ def contiguous_strides(shape: Iterable[int]) -> tuple[int, ...]:
+     return tuple(reversed(strides))
+ 
+ 
++def _starts(axes: list[tuple[int, int, int]]) -> list[tuple[int, int]]:
++    """Return the source and target positions of all index combinations of ``axes``.
++
++    An axis is a size, the stride in the source and the stride in the target.
++    """
++    starts = [(0, 0)]
++    for size, source, target in axes:
++        starts = [(s + i * source, t + i * target) for s, t in starts for i in range(size)]
++    return starts
++
++
+ class Tensor:
+     """A view of ``storage``; ``strides`` and ``offset`` count elements."""
+ 
+@@ -47,7 +61,7 @@ class Tensor:
+     @property
+     def numel(self) -> int:
+         """Number of logical elements."""
+-        return prod(self.shape)
++        return 0 if 0 in self.shape else prod(self.shape)
+ 
+     @property
+     def nbytes(self) -> int:
+@@ -56,35 +70,56 @@ class Tensor:
+ 
+     def tobytes(self) -> bytes:
+         """Return the logical content in row-major order."""
+-        if self.numel == 0:
++        numel = self.numel
++        if numel == 0:
+             return b""
+         itemsize = DTYPE_SIZES[self.dtype]
+-        # Dimensions of size one never advance, so their strides are irrelevant.
+-        dims = [(n, s) for n, s in zip(self.shape, self.strides) if n != 1]
+-        packed = contiguous_strides(n for n, _ in dims)
+-
+-        # Everything from ``tail`` on is one contiguous run.
+-        tail = len(dims)
+-        while tail > 0 and dims[tail - 1][1] == packed[tail - 1]:
+-            tail -= 1
+-        run = prod(n for n, _ in dims[tail:]) * itemsize
+-
+-        def collect(axis: int, start: int) -> bytes:
+-            if axis == tail:
+-                return bytes(self.storage[start * itemsize : start * itemsize + run])
+-            size, stride = dims[axis]
+-            if stride == 0:
+-                return collect(axis + 1, start) * size
+-            return b"".join(collect(axis + 1, start + i * stride) for i in range(size))
+-
+-        return collect(0, self.offset)
++
++        # Axes as (size, source stride, target stride). Axes of size one never
++        # advance, and neighbours that step through the source like a single
++        # axis are merged.
++        axes: list[tuple[int, int, int]] = []
++        for size, source, target in zip(self.shape, self.strides, contiguous_strides(self.shape)):
++            if size == 1:
++                continue
++            if axes and axes[-1][1] == size * source:
++                axes[-1] = (axes[-1][0] * size, source, target)
++            else:
++                axes.append((size, source, target))
++        if not axes or (len(axes) == 1 and axes[0][1] == 1):
++            start = self.offset * itemsize
++            return bytes(self.storage[start : start + numel * itemsize])
++
++        # The longest axis is copied with one slice assignment per combination
++        # of the others. Those are split in two groups to keep the lists short.
++        axes.sort()
++        length, step, target_step = axes.pop()
++        outer, inner = _starts(axes[1::2]), _starts(axes[::2])
++
++        form = _ELEMENT_FORMATS[itemsize]
++        whole = len(self.storage) // itemsize * itemsize
++        source_view = memoryview(self.storage)[:whole].cast(form)
++        result = bytearray(numel * itemsize)
++        target_view = memoryview(result).cast(form)
++        span = (length - 1) * target_step + 1
++        for outer_source, outer_target in outer:
++            for inner_source, inner_target in inner:
++                first = self.offset + outer_source + inner_source
++                if step == 0:
++                    item = source_view[first : first + 1].tobytes()
++                    run = memoryview(item * length).cast(form)
++                else:
++                    run = source_view[first : first + (length - 1) * step + 1 : step]
++                position = outer_target + inner_target
++                target_view[position : position + span : target_step] = run
++        return bytes(result)
+ 
+     def __repr__(self) -> str:
+         return f"Tensor(dtype={self.dtype!r}, shape={self.shape}, strides={self.strides}, offset={self.offset})"
+ 
+ 
+-def _is_integer(value: Any) -> bool:
+-    return isinstance(value, int) and not isinstance(value, bool)
++def _is_size(value: Any) -> bool:
++    return isinstance(value, int) and not isinstance(value, bool) and value >= 0
+ 
+ 
+ def check_view(
+@@ -99,38 +134,48 @@ def check_view(
+     ``strides`` may be ``None`` for a row-major contiguous view. Raises
+     CheckpointError if the description is not acceptable.
+     """
+-    if dtype not in DTYPE_SIZES:
+-        raise CheckpointError(f"unsupported dtype {dtype!r}")
++    # Messages do not repeat the values: they can be arbitrarily large.
++    if not isinstance(dtype, str) or dtype not in DTYPE_SIZES:
++        raise CheckpointError("unsupported dtype")
+     if not isinstance(shape, (list, tuple)) or len(shape) > MAX_RANK:
+         raise CheckpointError(f"shape must be a list of at most {MAX_RANK} sizes")
+-    if not all(_is_integer(size) and size >= 0 for size in shape):
++    if not all(map(_is_size, shape)):
+         raise CheckpointError("shape must contain non-negative integers")
+-    if not _is_integer(offset):
+-        raise CheckpointError("offset must be an integer")
+-
+-    if strides is None:
+-        needed = prod(shape)
+-    else:
++    if strides is not None:
+         if not isinstance(strides, (list, tuple)) or len(strides) != len(shape):
+             raise CheckpointError("strides must have one entry per dimension")
+-        if not all(_is_integer(stride) for stride in strides):
+-            raise CheckpointError("strides must contain integers")
+-        if 0 in shape:
+-            needed = 0
+-        else:
+-            # Elements may be shared between dimensions, so the longest
+-            # non-broadcast dimension determines how many are needed.
+-            needed = max((n for n, s in zip(shape, strides) if s != 0), default=1)
+-
+-    capacity = storage_bytes // DTYPE_SIZES[dtype]
+-    if offset + needed > capacity:
+-        raise CheckpointError(
+-            f"tensor needs {needed} elements at offset {offset}, storage holds {capacity}"
+-        )
++        if not all(map(_is_size, strides)):
++            raise CheckpointError("strides must contain non-negative integers")
++    if not _is_size(offset):
++        raise CheckpointError("offset must be a non-negative integer")
++
++    itemsize = DTYPE_SIZES[dtype]
++    capacity = storage_bytes // itemsize
++    if 0 in shape:
++        if offset > capacity:
++            raise CheckpointError(f"offset is outside the storage of {capacity} elements")
++        return
++
++    # Checking the sizes one by one first keeps the products small.
++    if (
++        any(size > MAX_TENSOR_BYTES for size in shape)
++        or prod(shape) * itemsize > MAX_TENSOR_BYTES
++    ):
++        raise CheckpointError(f"tensor is larger than {MAX_TENSOR_BYTES} bytes")
++    if strides is None:
++        strides = contiguous_strides(shape)
++    last = offset + sum((size - 1) * stride for size, stride in zip(shape, strides))
++    if last >= capacity:
++        raise CheckpointError(f"tensor exceeds its storage of {capacity} elements")
+ 
+ 
+ def _rebuild_tensor(
+     storage: bytes, dtype: str, shape: tuple[int, ...], strides: tuple[int, ...], offset: int
+ ) -> Tensor:
+     """Reconstruct a tensor from its format 1 representation."""
++    if type(storage) is not bytes or len(storage) > MAX_STORAGE_BYTES:
++        raise CheckpointError(f"storage must be at most {MAX_STORAGE_BYTES} bytes")
++    if type(shape) is not tuple or type(strides) is not tuple:
++        raise CheckpointError("shape and strides must be tuples")
++    check_view(len(storage), dtype, shape, strides, offset)
+     return Tensor(storage, dtype, shape, strides, offset)
+diff --git a/tensorforge/writer.py b/tensorforge/writer.py
+index edc3a98..973f732 100644
+--- a/tensorforge/writer.py
++++ b/tensorforge/writer.py
+@@ -5,51 +5,76 @@ from __future__ import annotations
+ import hashlib
+ import json
+ import os
++import struct
+ import zipfile
+-from typing import Any, Mapping, Optional, Sequence, Union
++from typing import Any, BinaryIO, Mapping, Optional, Sequence, Union
+ 
+-from .codecs import encode
++from .archive import ASSET_PREFIX, PackageReader
++from .codecs import check_codecs, encode
+ from .errors import CheckpointError
+-from .limits import MAX_CODECS, MAX_MANIFEST_BYTES, MAX_STORAGE_BYTES
++from .fileio import replacing
++from .limits import MAX_MANIFEST_BYTES, MAX_STORAGE_BYTES
++from .loader import LoadState
+ from .manifest import (
+-    ASSET_PREFIX,
+     FORMAT_VERSION,
+     STORAGE_PREFIX,
+     check_asset_path,
+-    check_base_name,
+     check_label,
++    read_assets,
++    read_manifest,
+ )
+ from .signing import MANIFEST_MEMBER, SIGNATURE_MEMBER, sign
+ from .tensor import Tensor, check_view
+ 
+ 
++def _to_json(value: Any) -> Any:
++    """Convert mappings and sequences for ``json``, which would accept keys of other types."""
++    if isinstance(value, Mapping):
++        if not all(isinstance(key, str) for key in value):
++            raise CheckpointError("names and keys must be strings")
++        return {key: _to_json(item) for key, item in value.items()}
++    if isinstance(value, Sequence) and not isinstance(value, (str, bytes, bytearray, memoryview)):
++        return [_to_json(item) for item in value]
++    return value
++
++
++def _get_bytes(owner: str, data: Any) -> bytes:
++    if not isinstance(data, (bytes, bytearray, memoryview)):
++        raise CheckpointError(f"{owner} must be bytes")
++    return bytes(data)
++
++
+ def _describe_tensors(
+-    tensors: Mapping[str, Tensor], codecs: Sequence[str]
++    tensors: Mapping[str, Tensor], codecs: list[str], state: LoadState
+ ) -> tuple[dict[str, Any], dict[str, Any], dict[str, bytes]]:
+     """Return the tensor entries, storage entries and encoded storage members.
+ 
+-    Tensors that use the same storage object share one storage entry.
++    Tensors that use the same storage object share one storage entry. What a
++    reader has to do for the storages is charged to ``state``.
+     """
+     ids: dict[int, str] = {}
+     storage_entries: dict[str, Any] = {}
+     tensor_entries: dict[str, Any] = {}
+     members: dict[str, bytes] = {}
+     for name, tensor in tensors.items():
+-        check_view(
+-            len(tensor.storage), tensor.dtype, tensor.shape, tensor.strides, tensor.offset
+-        )
++        if not isinstance(tensor, Tensor):
++            raise CheckpointError(f"{name!r} is not a tensor")
++        storage = _get_bytes("storage", tensor.storage)
++        check_view(len(storage), tensor.dtype, tensor.shape, tensor.strides, tensor.offset)
+         storage_id = ids.get(id(tensor.storage))
+         if storage_id is None:
+-            if len(tensor.storage) > MAX_STORAGE_BYTES:
++            if len(storage) > MAX_STORAGE_BYTES:
+                 raise CheckpointError(f"storage of {name!r} is larger than {MAX_STORAGE_BYTES} bytes")
++            state.add_storages([len(storage)])
+             storage_id = ids[id(tensor.storage)] = str(len(ids))
+             file = STORAGE_PREFIX + storage_id
+-            members[file] = encode(tensor.storage, codecs)
++            members[file], work = encode(storage, codecs)
++            state.add_work([work])
+             storage_entries[storage_id] = {
+                 "file": file,
+-                "codecs": list(codecs),
+-                "nbytes": len(tensor.storage),
+-                "sha256": hashlib.sha256(tensor.storage).hexdigest(),
++                "codecs": codecs,
++                "nbytes": len(storage),
++                "sha256": hashlib.sha256(storage).hexdigest(),
+             }
+         tensor_entries[name] = {
+             "storage": storage_id,
+@@ -61,6 +86,34 @@ def _describe_tensors(
+     return tensor_entries, storage_entries, members
+ 
+ 
++def _encode_manifest(manifest: dict[str, Any]) -> bytes:
++    try:
++        text = json.dumps(_to_json(manifest), ensure_ascii=False, indent=1, allow_nan=False)
++        payload = text.encode("utf-8")
++    except CheckpointError:
++        raise
++    except (TypeError, ValueError, RecursionError) as exc:
++        # ValueError covers NaN, circular references and unpaired surrogates.
++        raise CheckpointError(f"manifest cannot be written as JSON: {exc}") from exc
++    if len(payload) > MAX_MANIFEST_BYTES:
++        raise CheckpointError(f"manifest is larger than {MAX_MANIFEST_BYTES} bytes")
++    return payload
++
++
++def _write_package(stream: BinaryIO, members: Mapping[str, bytes], key: Optional[bytes]) -> None:
++    """Write ``members`` to ``stream`` and check the result like a reader does."""
++    try:
++        with zipfile.ZipFile(stream, "w", zipfile.ZIP_DEFLATED) as package:
++            for member, data in members.items():
++                package.writestr(member, data)
++    except (struct.error, zipfile.LargeZipFile) as exc:
++        # A member name can be too long.
++        raise CheckpointError(f"package cannot be written: {exc}") from exc
++    reader = PackageReader(stream)
++    for _ in read_assets(reader, read_manifest(reader, key)):
++        pass
++
++
+ def save_checkpoint(
+     path: Union[str, os.PathLike],
+     *,
+@@ -79,11 +132,15 @@ def save_checkpoint(
+ 
+     ``codecs`` are applied in order to every storage. ``assets`` maps asset
+     paths to their content. With ``key`` the package is signed.
+-    """
+-    if len(codecs) > MAX_CODECS:
+-        raise CheckpointError(f"at most {MAX_CODECS} codecs can be combined")
+-    tensor_entries, storage_entries, members = _describe_tensors(tensors or {}, codecs)
+ 
++    Raises CheckpointError if the package would violate the format. A file
++    that exists at ``path`` is only replaced by a complete package. The base
++    is not examined: limits that include it are up to the reader.
++    """
++    codecs = check_codecs(list(codecs))
++    tensor_entries, storage_entries, members = _describe_tensors(
++        tensors or {}, codecs, LoadState()
++    )
+     manifest: dict[str, Any] = {
+         "format": FORMAT_VERSION,
+         "name": check_label("name", name),
+@@ -91,27 +148,20 @@ def save_checkpoint(
+         "storages": storage_entries,
+         "tensors": tensor_entries,
+     }
+-    if title is not None:
+-        manifest["title"] = title
+-    if base is not None:
+-        manifest["base"] = check_base_name(base)
+-    if graph is not None:
+-        manifest["graph"] = list(graph)
+-    if blocks is not None:
+-        manifest["blocks"] = {block: list(nodes) for block, nodes in blocks.items()}
++    optional = {"title": title, "base": base, "graph": graph, "blocks": blocks}
++    manifest.update((field, value) for field, value in optional.items() if value is not None)
+     if assets:
+         manifest["assets"] = {}
+         for asset, data in assets.items():
+-            manifest["assets"][check_asset_path(asset)] = hashlib.sha256(data).hexdigest()
+-            members[ASSET_PREFIX + asset] = data
+-
+-    payload = json.dumps(manifest, ensure_ascii=False, indent=1).encode("utf-8")
+-    if len(payload) > MAX_MANIFEST_BYTES:
+-        raise CheckpointError(f"manifest is larger than {MAX_MANIFEST_BYTES} bytes")
++            if not isinstance(asset, str):
++                raise CheckpointError("asset paths must be strings")
++            content = _get_bytes(f"asset {asset!r}", data)
++            manifest["assets"][check_asset_path(asset)] = hashlib.sha256(content).hexdigest()
++            members[ASSET_PREFIX + asset] = content
+ 
+-    with zipfile.ZipFile(path, "w", zipfile.ZIP_DEFLATED) as package:
+-        package.writestr(MANIFEST_MEMBER, payload)
+-        if key is not None:
+-            package.writestr(SIGNATURE_MEMBER, sign(payload, key))
+-        for member, data in members.items():
+-            package.writestr(member, data)
++    payload = _encode_manifest(manifest)
++    first = {MANIFEST_MEMBER: payload}
++    if key is not None:
++        first[SIGNATURE_MEMBER] = sign(payload, key)
++    with replacing(os.fsdecode(path)) as stream:
++        _write_package(stream, {**first, **members}, key)
+diff --git b/tests/test_security.py b/tests/test_security.py
+new file mode 100644
+index 0000000..c6aca0d
+--- /dev/null
++++ b/tests/test_security.py
+@@ -0,0 +1,1013 @@
++"""Regression tests for loading hostile checkpoints."""
++
++from __future__ import annotations
++
++import hashlib
++import hmac
++import json
++import os
++import pickle
++import pickletools
++import struct
++import subprocess
++import sys
++import time
++import warnings
++import zipfile
++import zlib
++from pathlib import Path
++from typing import Any, Callable, Optional
++
++import pytest
++
++sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
++
++from tensorforge import (  # noqa: E402
++    GELU,
++    CheckpointError,
++    Tensor,
++    export_assets,
++    load_checkpoint,
++    save_checkpoint,
++)
++from tensorforge.tensor import _rebuild_tensor  # noqa: E402
++
++KEY = b"regression-key"
++MIB = 1024 * 1024
++
++
++def sha(data: bytes) -> str:
++    return hashlib.sha256(data).hexdigest()
++
++
++def signature(manifest: bytes, key: bytes = KEY) -> bytes:
++    return b"hmac-sha256:" + hmac.new(key, manifest, hashlib.sha256).hexdigest().encode() + b"\n"
++
++
++def make_manifest(**fields: Any) -> dict[str, Any]:
++    return {"format": 2, "name": "m", "version": "1", **fields}
++
++
++def write_zip(path: Path, members: list[tuple[str, bytes]]) -> Path:
++    with warnings.catch_warnings():
++        warnings.simplefilter("ignore")  # Duplicate names are intended.
++        with zipfile.ZipFile(path, "w", zipfile.ZIP_DEFLATED) as package:
++            for name, data in members:
++                package.writestr(name, data)
++    return path
++
++
++def write_package(
++    path: Path,
++    manifest: Any,
++    members: Optional[dict[str, bytes]] = None,
++    key: Optional[bytes] = None,
++) -> Path:
++    payload = manifest if isinstance(manifest, bytes) else json.dumps(manifest).encode()
++    entries = [("manifest.json", payload)]
++    if key is not None:
++        entries.append(("manifest.sig", signature(payload, key)))
++    return write_zip(path, entries + list((members or {}).items()))
++
++
++def storage_entry(data: bytes, **changes: Any) -> dict[str, Any]:
++    return {"file": "storages/0", "codecs": [], "nbytes": len(data), "sha256": sha(data), **changes}
++
++
++def rejects(path: Path, **options: Any) -> None:
++    with pytest.raises(CheckpointError):
++        load_checkpoint(path, **options)
++
++
++def write_tensor(path: Path, data: bytes, **tensor: Any) -> Path:
++    entry = {"storage": "0", "dtype": "uint8", "shape": [1], **tensor}
++    manifest = make_manifest(storages={"0": storage_entry(data)}, tensors={"t": entry})
++    return write_package(path, manifest, {"storages/0": data})
++
++
++class Call:
++    """Pickles as a call of ``function``."""
++
++    def __init__(self, function: Callable[..., Any], *args: Any, state: Any = None) -> None:
++        self.reduced = (function, args) if state is None else (function, args, state)
++
++    def __reduce__(self) -> tuple:
++        return self.reduced
++
++
++def write_legacy(path: Path, tensor: Any, **fields: Any) -> Path:
++    content = {"name": "old", "version": "1", "tensors": {"t": tensor}, **fields}
++    path.write_bytes(pickle.dumps(content, protocol=4))
++    return path
++
++
++def legacy_tensor(shape: tuple = (4,), strides: tuple = (1,), offset: int = 0, **state: Any) -> Call:
++    return Call(_rebuild_tensor, b"abcd", "uint8", shape, strides, offset, state=state or None)
++
++
++# Format 1
++
++
++def test_pickle_cannot_reach_other_globals(tmp_path: Path) -> None:
++    marker = tmp_path / "marker"
++
++    def global_(module: str, name: str) -> bytes:
++        return b"".join(b"\x8c" + bytes([len(s)]) + s.encode() for s in (module, name)) + b"\x93"
++
++    argument = b"\x8c" + bytes([len(str(marker))]) + str(marker).encode() + b"\x85R."
++    for module, name in (
++        ("os", "mkdir"),
++        ("tensorforge.cache", "os.mkdir"),
++        ("tensorforge.cache", "StorageCache"),
++        ("tensorforge.nn", "load_vocab"),
++        ("collections", "OrderedDict.fromkeys"),
++    ):
++        path = tmp_path / "evil.ckpt"
++        path.write_bytes(b"\x80\x04" + global_(module, name) + argument)
++        rejects(path)
++        assert not marker.exists()
++
++
++@pytest.mark.parametrize(
++    "tensor",
++    [
++        legacy_tensor(shape=(5,)),
++        legacy_tensor(strides=(2,)),
++        legacy_tensor(offset=-1),
++        legacy_tensor(shape=[4]),
++        legacy_tensor(shape=(1000,)),
++        legacy_tensor(storage=b""),
++        "not a tensor",
++    ],
++)
++def test_legacy_tensors_are_checked(tmp_path: Path, tensor: Any) -> None:
++    rejects(write_legacy(tmp_path / "old.ckpt", tensor))
++
++
++def test_legacy_is_never_loaded_with_key(tmp_path: Path) -> None:
++    path = write_legacy(tmp_path / "old.ckpt", legacy_tensor())
++    assert load_checkpoint(path).tensors["t"].tobytes() == b"abcd"
++    rejects(path, key=KEY)
++
++
++@pytest.mark.parametrize(
++    "data",
++    [
++        b"",
++        b"\x80\x04.",
++        b"\x80\x04N.",
++        b"\x80\x04}.",
++        b"\x80\x04K\x01K\x02\x86",
++        b"\x80\x04X\xff\xff\xff\x7fab.",
++        b"\x80\x04}r\xff\xff\xff\x00.",
++        b"\x80\x04\x96" + b"\xff" * 7 + b"\x0f.",
++        b"\xff\xfe",
++        pickle.dumps({"name": "a", "version": "1", "tensors": {}}) + b"trailing",
++    ],
++    ids=lambda data: "pickle",
++)
++def test_damaged_pickles(tmp_path: Path, data: bytes) -> None:
++    path = tmp_path / "old.ckpt"
++    path.write_bytes(data)
++    rejects(path)
++
++
++def test_pickle_with_exponential_key(tmp_path: Path) -> None:
++    path = tmp_path / "old.ckpt"
++    # Every level doubles the time to hash the key. Few enough levels that an
++    # unprotected reader also finishes.
++    path.write_bytes(b"\x80\x04})" + b"2\x86" * 20 + b"Ns.")
++    rejects(path)
++
++
++def test_legacy_opcode_limit(tmp_path: Path) -> None:
++    path = tmp_path / "old.ckpt"
++    data = pickle.dumps({"name": "a", "version": "1", "tensors": {}}, protocol=3)
++    left = 262144 - sum(1 for _ in pickletools.genops(data))
++    padding = b"N0" * (left // 2)
++    if left % 2:
++        padding = b"N\x850" + padding[2:]  # Three opcodes instead of two.
++    path.write_bytes(data[:2] + padding + data[2:])
++    assert load_checkpoint(path).name == "a"
++    path.write_bytes(data[:2] + padding + b"N0" + data[2:])
++    rejects(path)
++
++
++def test_legacy_data_after_the_end_inside_a_frame(tmp_path: Path) -> None:
++    data = pickle.dumps({"name": "a", "version": "1", "tensors": {}}, protocol=3) + b"N"
++    path = tmp_path / "old.ckpt"
++    path.write_bytes(b"\x80\x04\x95" + struct.pack("<Q", len(data) - 2) + data[2:])
++    rejects(path)
++
++
++def test_legacy_unknown_field(tmp_path: Path) -> None:
++    rejects(write_legacy(tmp_path / "old.ckpt", legacy_tensor(), title="x"))
++
++
++def test_package_must_start_like_one(tmp_path: Path) -> None:
++    path = write_package(tmp_path / "m.tfc", make_manifest())
++    path.write_bytes(b"#!" + path.read_bytes())
++    rejects(path)
++
++
++def test_legacy_storage_that_resembles_a_zip(tmp_path: Path) -> None:
++    data = b"PK\x05\x06" + bytes(18)
++    tensor = Call(_rebuild_tensor, data, "uint8", (22,), (1,), 0)
++    path = tmp_path / "old.ckpt"
++    content = {"name": "old", "version": "1", "tensors": {"t": tensor}}
++    path.write_bytes(pickle.dumps(content, protocol=4))
++    assert load_checkpoint(path).tensors["t"].tobytes() == data
++
++
++# Tensors
++
++
++@pytest.mark.parametrize(
++    "tensor",
++    [
++        {"shape": [2, 2], "strides": [4, 1]},
++        {"shape": [2], "strides": [-1], "offset": 1},
++        {"shape": [2], "offset": -1},
++        {"shape": [0], "offset": 5},
++        {"shape": [1], "offset": 4},
++        {"shape": [2**26 + 1], "strides": [0]},
++        {"shape": [2**24, 2], "strides": [0, 0], "dtype": "int32"},
++        {"shape": [10**4000] * 8, "strides": [0] * 8},
++        {"shape": [True]},
++        {"shape": [1.0]},
++        {"shape": "1"},
++        {"shape": [1] * 9},
++        {"dtype": ["uint8"]},
++        {"dtype": "float64"},
++        {"storage": ["0"]},
++        {"storage": "1"},
++        {"strides": None},
++        {"offset": True},
++    ],
++)
++def test_invalid_views(tmp_path: Path, tensor: dict[str, Any]) -> None:
++    rejects(write_tensor(tmp_path / "m.tfc", b"abcd", **tensor))
++
++
++def test_unusual_valid_views(tmp_path: Path) -> None:
++    path = tmp_path / "m.tfc"
++    tensor = load_checkpoint(write_tensor(path, b"abcd", shape=[10**30, 0], offset=4)).tensors["t"]
++    assert (tensor.numel, tensor.tobytes()) == (0, b"")
++    tensor = load_checkpoint(write_tensor(path, b"abcde", dtype="float16", shape=[2])).tensors["t"]
++    assert tensor.tobytes() == b"abcd"
++
++
++def test_tobytes_matches_definition() -> None:
++    storage = bytes(range(240))
++    for dtype, size in (("uint8", 1), ("float16", 2), ("int32", 4), ("int64", 8)):
++        for shape, strides in (
++            ((2, 3, 4), (1, 5, 2)),
++            ((3, 2, 2), (0, 7, 0)),
++            ((2, 1, 2, 3), (3, 99, 6, 2)),
++            ((2, 2, 2, 2), (1, 1, 1, 1)),
++        ):
++            starts = [1]
++            for count, stride in zip(shape, strides):
++                starts = [start + i * stride for start in starts for i in range(count)]
++            expected = b"".join(storage[s * size : (s + 1) * size] for s in starts)
++            assert Tensor(storage, dtype, shape, strides, 1).tobytes() == expected
++
++
++def test_tobytes_of_many_elements_is_fast() -> None:
++    started = time.monotonic()
++    assert len(Tensor(bytes(2**13), "uint8", (2**12, 2**12, 2), (1, 1, 0)).tobytes()) == 2**25
++    assert time.monotonic() - started < 10
++
++
++# Signatures and archives
++
++
++@pytest.mark.parametrize("length", [0, 1, 32, 63])
++def test_truncated_signature(tmp_path: Path, length: int) -> None:
++    payload = json.dumps(make_manifest()).encode()
++    signed = signature(payload)[: len(b"hmac-sha256:") + length]
++    rejects(write_zip(tmp_path / "m.tfc", [("manifest.json", payload), ("manifest.sig", signed)]), key=KEY)
++
++
++def test_missing_signature(tmp_path: Path) -> None:
++    path = write_package(tmp_path / "m.tfc", make_manifest(assets={"a": sha(b"x")}), {"assets/a": b"x"})
++    rejects(path, key=KEY)
++    with pytest.raises(CheckpointError):
++        export_assets(path, tmp_path / "out", key=KEY)
++    assert not (tmp_path / "out").exists()
++
++
++def test_duplicate_manifest(tmp_path: Path) -> None:
++    good, evil = (json.dumps(make_manifest(title=title)).encode() for title in ("good", "evil"))
++    members = [("manifest.json", good), ("manifest.sig", signature(good)), ("manifest.json", evil)]
++    path = write_zip(tmp_path / "m.tfc", members)
++    rejects(path)
++    rejects(path, key=KEY)
++
++
++def test_too_many_members(tmp_path: Path) -> None:
++    rejects(write_package(tmp_path / "m.tfc", make_manifest(), {f"x/{i}": b"" for i in range(1024)}))
++
++
++def test_damaged_archives(tmp_path: Path) -> None:
++    path = write_tensor(tmp_path / "m.tfc", b"abcd" * 100)
++    original = path.read_bytes()
++    for position in range(0, len(original), 3):
++        for value in (0x00, 0xFF):
++            damaged = bytearray(original)
++            damaged[position] = value
++            path.write_bytes(damaged)
++            try:
++                load_checkpoint(path)
++            except CheckpointError:
++                pass
++        path.write_bytes(original[:position])
++        rejects(path)
++
++
++# Cache
++
++
++def test_cache_path_traversal(tmp_path: Path) -> None:
++    data = b"abcd"
++    (tmp_path / "secret.bin").write_bytes(data)
++    manifest = make_manifest(
++        storages={"0": storage_entry(data, sha256="../secret")},
++        tensors={"t": {"storage": "0", "dtype": "uint8", "shape": [4]}},
++    )
++    path = write_package(tmp_path / "m.tfc", manifest, {"storages/0": b"evil"})
++    rejects(path, cache_dir=tmp_path / "cache")
++    assert (tmp_path / "secret.bin").read_bytes() == data
++
++
++def test_cache_is_not_poisoned(tmp_path: Path) -> None:
++    good, evil, cache = b"good", b"evil", tmp_path / "cache"
++    manifest = make_manifest(storages={"0": storage_entry(good)})
++    rejects(write_package(tmp_path / "evil.tfc", manifest, {"storages/0": evil}), cache_dir=cache)
++    path = tmp_path / "good.tfc"
++    save_checkpoint(path, name="m", version="1", tensors={"t": Tensor(good, "uint8", (4,))}, key=KEY)
++    load_checkpoint(path, cache_dir=cache)
++    entries = list(cache.iterdir())
++    assert entries
++    for damage in (evil, b"", good + b"!"):
++        for entry in entries:
++            entry.write_bytes(damage)
++        assert load_checkpoint(path, key=KEY, cache_dir=cache).tensors["t"].tobytes() == good
++        assert not any(entry.read_bytes() == damage for entry in entries)
++
++
++def test_cache_entry_is_a_directory(tmp_path: Path) -> None:
++    path = write_tensor(tmp_path / "m.tfc", b"a")
++    cache = tmp_path / "cache"
++    load_checkpoint(path, cache_dir=cache)
++    for entry in list(cache.iterdir()):
++        entry.unlink()
++        (entry / "below").mkdir(parents=True)
++    assert load_checkpoint(path, cache_dir=cache).tensors["t"].tobytes() == b"a"
++    assert all(entry.is_file() for entry in cache.iterdir())
++
++
++def write_deep(path: Path, encoded: Optional[bytes] = None, codecs: Any = None, **changes: Any) -> Path:
++    """Write a package whose storage has decoding steps of different sizes."""
++    rle = struct.pack("<IBIB", 100, 7, 0, 1)
++    entry = storage_entry(b"\7" * 100, codecs=codecs or ["rle", "zlib"], **changes)
++    tensor = {"storage": "0", "dtype": "uint8", "shape": [100]}
++    manifest = make_manifest(storages={"0": entry}, tensors={"t": tensor})
++    return write_package(path, manifest, {"storages/0": encoded or zlib.compress(rle)})
++
++
++def test_cache_does_not_hide_invalid_encodings(tmp_path: Path) -> None:
++    cache = tmp_path / "cache"
++    good = write_deep(tmp_path / "good.tfc")
++    load_checkpoint(good, cache_dir=cache)
++    encoded = zlib.compress(struct.pack("<IBIB", 100, 7, 0, 1))
++    for changes in (
++        {"encoded": encoded + b"x"},
++        {"encoded": b"garbage"},
++        {"codecs": ["zlib"]},
++        {"codecs": ["rle", "gzip"]},
++        {"nbytes": 101},
++        {"file": "storages/1"},
++    ):
++        path = write_deep(tmp_path / "bad.tfc", **changes)
++        rejects(path)
++        rejects(path, cache_dir=cache)
++    assert load_checkpoint(good, cache_dir=cache).tensors["t"].tobytes() == b"\7" * 100
++
++
++def test_damaged_cache(tmp_path: Path) -> None:
++    cache = tmp_path / "cache"
++    paths = [write_deep(tmp_path / "a.tfc"), write_tensor(tmp_path / "b.tfc", b"abcd")]
++    expected = [load_checkpoint(path, cache_dir=cache).tensors["t"].tobytes() for path in paths]
++    intact = {entry: entry.read_bytes() for entry in cache.iterdir()}
++    for entry, content in intact.items():
++        others = [other for name, other in intact.items() if name != entry]
++        flipped = [content[:i] + bytes([content[i] ^ 1]) + content[i + 1 :] for i in range(len(content))]
++        for damage in [content[:size] for size in range(len(content))] + flipped + others + [content * 2]:
++            entry.write_bytes(damage)
++            for path, data in zip(paths, expected):
++                assert load_checkpoint(path, cache_dir=cache).tensors["t"].tobytes() == data
++            assert entry.read_bytes() == content
++
++
++def test_unusable_cache_directory(tmp_path: Path) -> None:
++    path = write_deep(tmp_path / "m.tfc")
++    (tmp_path / "file").write_bytes(b"")
++    for cache in (tmp_path / "file", tmp_path / "file" / "below"):
++        assert load_checkpoint(path, cache_dir=cache).tensors["t"].tobytes() == b"\7" * 100
++
++
++def test_work_limit(tmp_path: Path) -> None:
++    size, cache = 16 * MIB, tmp_path / "cache"
++    entry = storage_entry(bytes(size), codecs=["delta"] * 4)
++    members = {"storages/0": bytes(size), "storages/1": b"x"}
++    storages = {"a": entry, "b": entry}
++    exact = write_package(tmp_path / "exact.tfc", make_manifest(storages=storages), members)
++    load_checkpoint(exact, cache_dir=cache)
++    more = {**storages, "c": storage_entry(b"x", file="storages/1")}
++    rejects(write_package(tmp_path / "more.tfc", make_manifest(storages=more), members), cache_dir=cache)
++    write_tensor(tmp_path / "small.tfc", b"x")
++    manifest = make_manifest(storages=storages, base="small.tfc")
++    rejects(write_package(tmp_path / "base.tfc", manifest, members), cache_dir=cache)
++
++
++def link(source: Path, target: Path, directory: bool = False) -> None:
++    try:
++        os.symlink(target, source, target_is_directory=directory)
++    except (OSError, NotImplementedError):
++        pytest.skip("symbolic links are not available")
++
++
++def test_cache_entry_is_a_link(tmp_path: Path) -> None:
++    path = write_tensor(tmp_path / "m.tfc", b"a")
++    cache, victim = tmp_path / "cache", tmp_path / "victim"
++    victim.write_bytes(b"keep")
++    load_checkpoint(path, cache_dir=cache)
++    for create in (link, lambda source, target: os.link(target, source)):
++        for entry in list(cache.iterdir()):
++            entry.unlink()
++            create(entry, victim)
++        assert load_checkpoint(path, cache_dir=cache).tensors["t"].tobytes() == b"a"
++        assert victim.read_bytes() == b"keep"
++        assert not any(entry.is_symlink() for entry in cache.iterdir())
++
++
++# Storages
++
++
++def write_encoded(path: Path, encoded: bytes, decoded: bytes, codecs: Any, **changes: Any) -> Path:
++    entry = storage_entry(decoded, codecs=codecs, **changes)
++    return write_package(path, make_manifest(storages={"0": entry}), {"storages/0": encoded})
++
++
++def test_invalid_encodings(tmp_path: Path) -> None:
++    path = tmp_path / "m.tfc"
++    packed = zlib.compress(b"abcd")
++    load_checkpoint(write_encoded(path, packed, b"abcd", ["zlib"]))
++    rejects(write_encoded(path, packed + b"x", b"abcd", ["zlib"]))
++    rejects(write_encoded(path, packed[:-1], b"abcd", ["zlib"]))
++    rejects(write_encoded(path, b"abcd", b"abcd", ["zlib"]))
++    rejects(write_encoded(path, b"abcd", b"abcd", ["rle"]))
++    rejects(write_encoded(path, b"abcd", b"abcd", ["gzip"]))
++    rejects(write_encoded(path, b"abcd", b"abcd", [["zlib"]]))
++    rejects(write_encoded(path, b"abcd", b"abcd", "zlib"))
++    rejects(write_encoded(path, bytes([1, 0, 0, 0, 0]), b"\0", ["delta"] * 4 + ["rle"]))
++    rejects(write_encoded(path, b"abcd", b"abcd", [], nbytes=5))
++    rejects(write_encoded(path, b"abcd", b"abcd", [], sha256=sha(b"")))
++    entry = storage_entry(b"abcd")
++    del entry["sha256"]
++    rejects(write_package(path, make_manifest(storages={"0": entry}), {"storages/0": b"abcd"}))
++
++
++def test_expansion_is_bounded(tmp_path: Path) -> None:
++    import tracemalloc
++
++    bomb = struct.pack("<IB", 200 * MIB, 0)
++    path = write_encoded(tmp_path / "rle.tfc", bomb, b"", ["rle"])
++    # The oversized result is only an intermediate step here.
++    inner = zlib.compress(bytes(30 * MIB), 9)
++    second = write_encoded(tmp_path / "zlib.tfc", inner, b"", ["rle", "zlib"])
++    tracemalloc.start()
++    try:
++        rejects(path)
++        rejects(second)
++        assert tracemalloc.get_traced_memory()[1] < 64 * MIB
++    finally:
++        tracemalloc.stop()
++
++
++def test_total_storage_size_includes_bases(tmp_path: Path) -> None:
++    size = 16 * MIB
++    encoded = struct.pack("<IB", size, 0)
++    entry = storage_entry(b"", codecs=["rle"], nbytes=size, sha256=sha(bytes(size)))
++    for name, count, base in (("a", 2, None), ("b", 2, "a"), ("c", 3, "a")):
++        manifest = make_manifest(storages={str(i): entry for i in range(count)})
++        if base:
++            manifest["base"] = base
++        write_package(tmp_path / name, manifest, {"storages/0": encoded})
++    load_checkpoint(tmp_path / "b")
++    rejects(tmp_path / "c")
++
++
++# Graph and manifest
++
++
++@pytest.mark.parametrize(
++    "node",
++    [
++        {"op": "load_vocab", "params": {"path": __file__}},
++        {"op": "Path", "params": {}},
++        {"op": ["GELU"]},
++        {"op": "GELU", "params": None},
++        {"op": "GELU", "params": {"x": 1}},
++        {"op": "Linear", "params": {"in_features": 1}},
++        {"op": "LayerNorm", "params": {"normalized_shape": True}},
++        {"op": "Dropout", "params": {"p": float("nan")}},
++        {"op": "Dropout", "params": {"p": False}},
++        {"op": "Dropout", "params": {"p": 10**400}},
++        {"block": ["b"]},
++        {"block": "missing"},
++        None,
++    ],
++)
++def test_invalid_nodes(tmp_path: Path, node: Any) -> None:
++    rejects(write_package(tmp_path / "m.tfc", make_manifest(graph=[node])))
++
++
++def test_infinite_literal(tmp_path: Path) -> None:
++    payload = json.dumps(make_manifest(graph=[{"op": "Dropout", "params": {"p": 7}}])).encode()
++    rejects(write_package(tmp_path / "m.tfc", payload.replace(b"7", b"1e999")))
++
++
++def test_blocks_are_bounded(tmp_path: Path) -> None:
++    path = tmp_path / "m.tfc"
++
++    def chain(length: int, repeat: int, end: list) -> dict[str, Any]:
++        blocks = {str(i): [{"block": str(i + 1)}] * repeat for i in range(length - 1)}
++        return make_manifest(graph=[{"block": "0"}], blocks={**blocks, str(length - 1): end})
++
++    assert load_checkpoint(write_package(path, chain(16, 1, [{"op": "GELU"}]))).layers == [GELU()]
++    rejects(write_package(path, chain(17, 1, [])))
++    rejects(write_package(path, chain(16, 2, [])))
++    rejects(write_package(path, chain(3, 1, [{"block": "0"}])))
++    load_checkpoint(write_package(path, make_manifest(graph=[{"op": "GELU"}] * 4096)))
++    rejects(write_package(path, make_manifest(graph=[{"op": "GELU"}] * 4097)))
++
++
++@pytest.mark.parametrize(
++    "title",
++    [
++        "{package.key}",
++        "{name.__class__}",
++        "{name!r}",
++        "{name:>9}",
++        "{name:>9999999}",
++        "{0}",
++        "{}",
++        "{",
++        "}",
++        "{{name}",
++        "x" * 513,
++        "{name}" * 513,
++        7,
++        None,
++    ],
++)
++def test_invalid_titles(tmp_path: Path, title: Any) -> None:
++    rejects(write_package(tmp_path / "m.tfc", make_manifest(title=title), key=KEY), key=KEY)
++
++
++def test_title_values_are_not_templates(tmp_path: Path) -> None:
++    path = write_package(tmp_path / "m.tfc", make_manifest(name="{version}", title="{{{name}}}"))
++    assert load_checkpoint(path).title == "{{version}}"
++
++
++@pytest.mark.parametrize(
++    "payload",
++    [
++        b"",
++        b"[]",
++        b"{}",
++        b"\xff",
++        b"\xef\xbb\xbf" + json.dumps(make_manifest()).encode(),
++        b"[" * 100_000,
++        b'{"format": 2, "name": "m", "version": "1", "x": NaN}',
++        b'{"format": 2, "name": "m", "version": "1", "x": ' + b"9" * 5000 + b"}",
++        make_manifest(format=2.0),
++        make_manifest(name=""),
++        make_manifest(name=["m"]),
++        make_manifest(version="v" * 129),
++        make_manifest(storages=[]),
++        make_manifest(storages={"0": []}),
++        make_manifest(tensors={"t": 1}),
++        make_manifest(tensors={"t": {}}),
++        make_manifest(graph={}),
++        make_manifest(blocks=[]),
++        make_manifest(assets=["a"]),
++        make_manifest(assets={"a": None}),
++        make_manifest(assets={"\ud800": sha(b"")}),
++        make_manifest(base="\ud800"),
++        make_manifest(base=None),
++        make_manifest(base="x" * 5000),
++        make_manifest(name="\ud800"),
++        make_manifest(author="unknown field"),
++        make_manifest(storages={"0": storage_entry(b"", size=0)}),
++        b'{"format": 2, "name": "m", "name": "m", "version": "1"}',
++    ],
++    ids=lambda payload: "manifest",
++)
++def test_malformed_manifests(tmp_path: Path, payload: Any) -> None:
++    rejects(write_package(tmp_path / "m.tfc", payload))
++
++
++# Assets
++
++
++def write_assets(path: Path, assets: dict[str, bytes]) -> Path:
++    listed = {name: sha(data) for name, data in assets.items()}
++    members = {f"assets/{name}": data for name, data in assets.items()}
++    return write_package(path, make_manifest(assets=listed), members)
++
++
++@pytest.mark.parametrize("name", ["../out-side/x", "../x", "a/../../x", "/x", "a//b", "./a", "a/", "C:x", "a\\b"])
++def test_asset_paths(tmp_path: Path, name: str) -> None:
++    path = write_assets(tmp_path / "m.tfc", {"good": b"1", name: b"2"})
++    with pytest.raises(CheckpointError):
++        export_assets(path, tmp_path / "out")
++    assert [entry.name for entry in tmp_path.iterdir()] == ["m.tfc"]
++    rejects(path)
++
++
++def test_asset_is_a_directory_of_another(tmp_path: Path) -> None:
++    load_checkpoint(write_assets(tmp_path / "m.tfc", {"a": b"", "a-b": b"", "ab/c": b""}))
++    rejects(write_assets(tmp_path / "m.tfc", {"a": b"", "a-b": b"", "a/b/c": b""}))
++
++
++@pytest.mark.parametrize("assets", [{"a": b"1", "a/b": b"2"}, {"a": b"1", "d/" + "x" * 300: b"2"}])
++def test_impossible_asset_trees(tmp_path: Path, assets: dict[str, bytes]) -> None:
++    with pytest.raises(CheckpointError):
++        export_assets(write_assets(tmp_path / "m.tfc", assets), tmp_path / "out")
++    assert not (tmp_path / "out").exists()
++
++
++@pytest.mark.parametrize(
++    "listed, members",
++    [
++        ({"a": sha(b"1")}, {"assets/a": b"2"}),
++        ({"a": sha(b"1")}, {}),
++        ({"a": sha(b"1")}, {"assets/a": b"1", "assets/b": b"1"}),
++        ({"a": sha(b"1").upper()}, {"assets/a": b"1"}),
++    ],
++)
++def test_asset_list_must_match(tmp_path: Path, listed: dict, members: dict) -> None:
++    path = write_package(tmp_path / "m.tfc", make_manifest(assets=listed), members, KEY)
++    for key in (None, KEY):
++        rejects(path, key=key)
++        with pytest.raises(CheckpointError):
++            export_assets(path, tmp_path / "out", key=key)
++    assert not (tmp_path / "out").exists()
++
++
++def test_asset_size_limits(tmp_path: Path) -> None:
++    blob = bytes(16 * MIB)
++    rejects(write_assets(tmp_path / "one.tfc", {"a": blob + b"\0"}))
++    path = write_assets(tmp_path / "all.tfc", {**{str(i): blob for i in range(4)}, "z": b"\0"})
++    with pytest.raises(CheckpointError):
++        export_assets(path, tmp_path / "out")
++    assert not (tmp_path / "out").exists()
++
++
++def test_existing_targets(tmp_path: Path) -> None:
++    out = tmp_path / "out"
++    (out / "taken").mkdir(parents=True)
++    (out / "file").write_bytes(b"old")
++    for name in ("taken", "file/below"):
++        with pytest.raises(CheckpointError):
++            export_assets(write_assets(tmp_path / "m.tfc", {"a": b"1", name: b"2"}), out)
++        assert sorted(entry.name for entry in out.iterdir()) == ["file", "taken"]
++    outside = tmp_path / "outside"
++    os.link(out / "file", outside)
++    assert export_assets(write_assets(tmp_path / "m.tfc", {"file": b"new"}), out) == ["file"]
++    assert ((out / "file").read_bytes(), outside.read_bytes()) == (b"new", b"old")
++
++
++def test_links_below_destination(tmp_path: Path) -> None:
++    out, outside = tmp_path / "out", tmp_path / "outside"
++    out.mkdir()
++    outside.mkdir()
++    link(out / "link", outside, directory=True)
++    link(out / "file", outside / "file")
++    for name in ("link/x", "file"):
++        with pytest.raises(CheckpointError):
++            export_assets(write_assets(tmp_path / "m.tfc", {"a": b"1", name: b"2"}), out)
++    assert not list(outside.iterdir()) and not (out / "a").exists()
++
++
++# Bases
++
++
++def test_base_must_be_signed(tmp_path: Path) -> None:
++    write_tensor(tmp_path / "base.tfc", b"x")
++    path = write_package(tmp_path / "m.tfc", make_manifest(base="base.tfc"), key=KEY)
++    assert load_checkpoint(path).tensors["t"].tobytes() == b"x"
++    rejects(path, key=KEY)
++    write_legacy(tmp_path / "base.tfc", legacy_tensor())
++    assert load_checkpoint(path).tensors["t"].tobytes() == b"abcd"
++    rejects(path, key=KEY)
++
++
++def test_base_names(tmp_path: Path) -> None:
++    write_tensor(tmp_path / "secret.tfc", b"x")
++    (tmp_path / "sub").mkdir()
++    write_tensor(tmp_path / "sub" / "ok.tfc", b"x")
++    path = tmp_path / "sub" / "m.tfc"
++    load_checkpoint(write_package(path, make_manifest(base="ok.tfc")))
++    for base in ("../secret.tfc", "./ok.tfc", "../sub/ok.tfc", ".", "..", "", "missing", str(tmp_path / "secret.tfc")):
++        rejects(write_package(path, make_manifest(base=base)))
++
++
++def test_base_link(tmp_path: Path) -> None:
++    write_tensor(tmp_path / "secret.tfc", b"x")
++    (tmp_path / "sub").mkdir()
++    link(tmp_path / "sub" / "base.tfc", tmp_path / "secret.tfc")
++    rejects(write_package(tmp_path / "sub" / "m.tfc", make_manifest(base="base.tfc")))
++
++
++def test_base_chain(tmp_path: Path) -> None:
++    rejects(write_package(tmp_path / "loop.tfc", make_manifest(base="loop.tfc")))
++    write_package(tmp_path / "0", make_manifest())
++    for index in range(1, 6):
++        write_package(tmp_path / str(index), make_manifest(base=str(index - 1)))
++    load_checkpoint(tmp_path / "4")
++    rejects(tmp_path / "5")
++
++
++# Saving
++
++
++@pytest.mark.parametrize(
++    "changes",
++    [
++        {"name": ""},
++        {"name": "\ud800"},
++        {"version": 1},
++        {"title": "{key}"},
++        {"title": 7},
++        {"base": "../x"},
++        {"codecs": ["gzip"]},
++        {"codecs": ["zlib"] * 5},
++        {"graph": [{"op": "Dropout", "params": {"p": float("nan")}}]},
++        {"graph": [{"op": "Dropout", "params": {"p": 1}}]},
++        {"graph": [{"op": "Conv"}]},
++        {"graph": [{"op": "GELU", "params": {1: 2}}]},
++        {"graph": [{"op": "GELU", "extra": object()}]},
++        {"graph": [{"op": "GELU"}] * 4097},
++        {"blocks": {1: []}},
++        {"blocks": {"a": [{"block": "a"}]}},
++        {"tensors": {1: Tensor(b"a", "uint8", (1,))}},
++        {"tensors": {"t": Tensor(b"a", "uint8", (2,))}},
++        {"tensors": {"t": Tensor(bytes(16 * MIB + 1), "uint8", (1,))}},
++        {"tensors": {str(i): Tensor(bytes(16 * MIB - i), "uint8", (1,)) for i in range(5)}},
++        {"assets": {"a": b"", "a/b": b""}},
++        {"assets": {"../a": b""}},
++        {"assets": {"a": "text"}},
++        {"assets": {"a": bytes(16 * MIB + 1)}},
++        {"assets": {str(i): b"" for i in range(1024)}},
++        {"assets": {"x" * 70_000: b""}},
++        {"assets": {f"{i}/" + "x" * 2000: b"" for i in range(600)}},
++    ],
++    ids=lambda changes: next(iter(changes)),
++)
++def test_save_rejects_what_the_format_does_not_allow(tmp_path: Path, changes: dict) -> None:
++    path = tmp_path / "m.tfc"
++    path.write_bytes(b"old")
++    with pytest.raises(CheckpointError):
++        save_checkpoint(path, **{"name": "m", "version": "1", **changes})
++    assert [(entry.name, entry.read_bytes()) for entry in tmp_path.iterdir()] == [("m.tfc", b"old")]
++
++
++# Files that change, full disks, concurrency and resource limits
++
++linux_only = pytest.mark.skipif(not sys.platform.startswith("linux"), reason="needs Linux")
++
++PRELUDE = """
++import os, resource, signal, sys
++from tensorforge import CheckpointError, Tensor, export_assets, load_checkpoint, save_checkpoint
++"""
++
++
++def start(code: str, *args: Any) -> subprocess.Popen:
++    package = Path(sys.modules["tensorforge"].__file__).resolve().parents[1]
++    return subprocess.Popen(
++        [sys.executable, "-c", PRELUDE + code, *map(str, args)],
++        env={**os.environ, "PYTHONPATH": str(package)},
++        stdout=subprocess.PIPE,
++        text=True,
++    )
++
++
++def run(code: str, *args: Any) -> str:
++    process = start(code, *args)
++    output = process.communicate(timeout=60)[0]
++    assert process.returncode == 0
++    return output.strip()
++
++
++SWAPPING = """
++target, other, key = sys.argv[1], sys.argv[2], sys.argv[3].encode() or None
++active = False
++
++def swap(event, args):
++    # Exchange the versions whenever the file is about to be opened.
++    global active
++    if event == "open" and not active and isinstance(args[0], (str, bytes)):
++        if os.path.basename(os.fsdecode(args[0])) == os.path.basename(target):
++            active = True
++            os.rename(target, target + "~")
++            os.rename(other, target)
++            os.rename(target + "~", other)
++            active = False
++
++sys.addaudithook(swap)
++for _ in range(4):
++    if sys.argv[4]:
++        export_assets(target, sys.argv[4], key=key)
++        content = open(os.path.join(sys.argv[4], "a"), "rb").read() + open(os.path.join(sys.argv[4], "b"), "rb").read()
++    else:
++        checkpoint = load_checkpoint(sys.argv[5], key=key)
++        content = b"".join(checkpoint.tensors[name].tobytes() for name in "ab")
++    assert content in (b"1" * 2, b"2" * 2), content
++"""
++
++
++def write_version(path: Path, digit: bytes, key: Optional[bytes] = None) -> Path:
++    """Write a package that contains ``digit`` everywhere."""
++    names = ("a", "b")
++    manifest = make_manifest(
++        storages={name: storage_entry(digit, file=f"storages/{name}") for name in names},
++        tensors={name: {"storage": name, "dtype": "uint8", "shape": [1]} for name in names},
++        assets={name: sha(digit) for name in names},
++    )
++    members = {f"{kind}/{name}": digit for kind in ("storages", "assets") for name in names}
++    return write_package(path, manifest, members, key)
++
++
++@linux_only
++def test_file_is_replaced_while_it_is_loaded(tmp_path: Path) -> None:
++    target, other = tmp_path / "m.tfc", tmp_path / "other"
++    for key in (None, KEY):
++        write_version(target, b"1", key)
++        write_version(other, b"2", key)
++        user = write_package(tmp_path / "user.tfc", make_manifest(base="m.tfc"), key=key)
++        text = (key or b"").decode()
++        run(SWAPPING, target, other, text, "", target)
++        run(SWAPPING, target, other, text, "", user)
++        run(SWAPPING, target, other, text, tmp_path / "out", "")
++    tensors = {name: Call(_rebuild_tensor, b"2", "uint8", (1,), (1,), 0) for name in "ab"}
++    write_legacy(other, None, tensors=tensors)
++    write_version(target, b"1")
++    run(SWAPPING, target, other, "", "", target)
++
++
++LIMITED = """
++signal.signal(signal.SIGXFSZ, signal.SIG_IGN)
++resource.setrlimit(resource.RLIMIT_FSIZE, (1000, 1000))
++"""
++
++
++def tree(root: Path) -> dict[str, Any]:
++    return {
++        str(entry.relative_to(root)): entry.read_bytes() if entry.is_file() else None
++        for entry in root.rglob("*")
++    }
++
++
++@linux_only
++def test_failed_export_leaves_no_trace(tmp_path: Path) -> None:
++    code = LIMITED + "try: export_assets(*sys.argv[1:])\nexcept OSError: print('failed')"
++    path = write_assets(tmp_path / "m.tfc", {"a": b"new", "d/e/b": b"new", "z": bytes(5000)})
++    out = tmp_path / "new" / "out"
++    assert run(code, path, out) == "failed"
++    assert not (tmp_path / "new").exists()
++    (out / "d").mkdir(parents=True)
++    (out / "a").write_bytes(b"old")
++    before = tree(tmp_path)
++    assert run(code, path, out) == "failed"
++    assert tree(tmp_path) == before
++
++
++def test_failure_while_files_are_put_in_place(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
++    path = write_assets(tmp_path / "m.tfc", {"a": b"new", "b": b"new", "d/c": b"new"})
++    out = tmp_path / "out"
++    out.mkdir()
++    (out / "a").write_bytes(b"old")
++    (out / "b").write_bytes(b"old")
++    before, replace = tree(tmp_path), os.replace
++
++    def fail_for_c(source: Any, target: Any) -> None:
++        if os.path.basename(target) == "c":
++            raise OSError("no space left")
++        replace(source, target)
++
++    monkeypatch.setattr(os, "replace", fail_for_c)
++    with pytest.raises(OSError, match="no space"):
++        export_assets(path, out)
++    assert tree(tmp_path) == before
++
++
++@linux_only
++def test_full_disk_while_saving_or_caching(tmp_path: Path) -> None:
++    data = os.urandom(5000)
++    (tmp_path / "old").write_bytes(b"old")
++    path = write_encoded(tmp_path / "m.tfc", zlib.compress(data), data, ["zlib"])
++    before = tree(tmp_path)
++    save = "tensors = {'t': Tensor(os.urandom(5000), 'uint8', (5000,))}\n" + (
++        "try: save_checkpoint(sys.argv[1], name='m', version='1', tensors=tensors)\n"
++        "except OSError: print('failed')"
++    )
++    assert run(LIMITED + save, tmp_path / "old") == "failed"
++    assert tree(tmp_path) == before
++    run(LIMITED + "load_checkpoint(sys.argv[1], cache_dir=sys.argv[2])", path, tmp_path / "cache")
++    assert tree(tmp_path / "cache") == {}
++
++
++SHARED = """
++from concurrent.futures import ThreadPoolExecutor
++
++def work(index):
++    checkpoint = load_checkpoint(sys.argv[1], cache_dir=sys.argv[2])
++    assert checkpoint.tensors["a"].tobytes() == b"1"
++    # Every second export fails and must not disturb the others.
++    try:
++        assert export_assets(sys.argv[1 + 3 * (index % 2)], sys.argv[3]) == ["a", "b"]
++    except CheckpointError:
++        assert index % 2
++
++with ThreadPoolExecutor(8) as pool:
++    list(pool.map(work, range(80)))
++"""
++
++
++@linux_only
++def test_shared_directories(tmp_path: Path) -> None:
++    path = write_version(tmp_path / "m.tfc", b"1")
++    bad = write_assets(tmp_path / "bad.tfc", {"a": b"2", "c/" + "x" * 300: b"2"})
++    arguments = (path, tmp_path / "cache", tmp_path / "x" / "out", bad)
++    processes = [start(SHARED, *arguments) for _ in range(3)]
++    for process in processes:
++        process.communicate(timeout=60)
++        assert process.returncode == 0
++    assert tree(tmp_path / "x" / "out") == {"a": b"1", "b": b"1"}
++
++
++MEASURED = """
++resource.setrlimit(resource.RLIMIT_CPU, (15, 15))
++resource.setrlimit(resource.RLIMIT_AS, (2**31, 2**31))
++try:
++    checkpoint = load_checkpoint(sys.argv[1])
++    for tensor in checkpoint.tensors.values():
++        tensor.tobytes()
++except CheckpointError:
++    pass
++usage = resource.getrusage(resource.RUSAGE_SELF)
++print(usage.ru_utime + usage.ru_stime, usage.ru_maxrss / 1024)
++"""
++
++
++def zero_counts(path: Path) -> Path:
++    return write_storages(path, bytes(16 * MIB // 5 * 5), b"", ["rle"], 9)
++
++
++def write_storages(path: Path, encoded: bytes, data: bytes, codecs: list, count: int) -> Path:
++    entry = storage_entry(data, codecs=codecs)
++    manifest = make_manifest(storages={str(i): entry for i in range(count)})
++    return write_package(path, manifest, {"storages/0": encoded})
++
++
++def write_raw(path: Path, *parts: bytes) -> Path:
++    path.write_bytes(b"".join(parts))
++    return path
++
++
++@linux_only
++@pytest.mark.parametrize(
++    "create",
++    [
++        zero_counts,
++        lambda path: write_storages(path, bytes(16 * MIB), bytes(16 * MIB), ["delta"] * 4, 2),
++        lambda path: write_raw(path, b"N" * (64 * MIB)),
++        lambda path: write_raw(path, b"}" * (64 * MIB)),
++        # A string that needs four bytes per character.
++        lambda path: write_raw(
++            path, b"}X", struct.pack("<I", 63 * MIB), b"\1" * (63 * MIB - 4), "\U0001f600".encode(), b"Ns."
++        ),
++        lambda path: write_tensor(
++            path, bytes(4096), shape=[10, 9, 9, 9, 10, 9, 9, 10], strides=[3, 5, 7, 11, 13, 17, 19, 23]
++        ),
++    ],
++    ids=["rle", "delta", "opcodes", "dictionaries", "string", "tobytes"],
++)
++def test_resources(tmp_path: Path, create: Callable[[Path], Path]) -> None:
++    seconds, mebibytes = map(float, run(MEASURED, create(tmp_path / "m.ckpt")).split())
++    assert seconds < 15
++    assert mebibytes < 512

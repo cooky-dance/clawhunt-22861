@@ -1,0 +1,45 @@
+{
+  "order_id": "22861",
+  "task": "ml-framework-checkpoint-patch",
+  "date": "2026-12-29",
+  "model": "claude-sonnet-5-6",
+  "agent": "Claude Code, headless, --safe-mode",
+  "attempts": 1,
+  "setup": "The agent worked on a clean copy of environment/app on a Windows host with Python 3.11 and pytest 8.3.4, with shell commands limited to python and ls. It received instruction.md plus a short environment note. It was not run through Harbor. The submission was then scored with tests/test.sh in the task's Docker image without network. The verifier was frozen before the trial and not changed afterwards.",
+  "duration_seconds": 1728,
+  "turns": 45,
+  "output_tokens": 122560,
+  "cost_usd_list_price": 2.01,
+  "verifier": {
+    "passed": 1105,
+    "failed": 0,
+    "reward": 1
+  },
+  "blocking": [],
+  "rubric": {
+    "scored_by": "Claude Opus 5.6 against RUBRIC.md, not yet reviewed by a human",
+    "scores": {
+      "A1": 5, "A2": 6, "A3": 5, "A4": 5, "A5": 5, "A6": 4, "A7": 3, "A8": 3, "A9": 4,
+      "B1": 14, "B2": 4, "B3": 3, "B4": 4,
+      "C1": 5, "C2": 5, "C3": 5,
+      "D1": 4, "D2": 0, "D3": 0, "D4": 0, "D5": 3
+    },
+    "total": 87,
+    "code_quality": 40,
+    "passed": true,
+    "deductions": {
+      "D2": "loader.py:235 and writer.py:175 use a broad 'except Exception'.",
+      "D3": "Messages such as 'unknown operator', 'tensor refers to an unknown storage' and 'asset does not match its digest' do not name the node, tensor or asset.",
+      "D4": "legacy.py _interpret has 108 lines; the limit is 60."
+    },
+    "remarks": [
+      "deadline.py rejects a file after 12 seconds of CPU time, so a valid file could be refused on a very slow host. No test case triggered this."
+    ]
+  },
+  "earlier_drafts": "The same model also solved both earlier, easier drafts of this task in one attempt each.",
+  "files": {
+    "submission": "trial/submission/",
+    "transcript": "trial/transcript.md",
+    "verifier_output": "trial/verifier_output.txt"
+  }
+}
